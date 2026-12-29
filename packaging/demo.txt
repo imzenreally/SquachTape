@@ -1,0 +1,4 @@
+[log] 2 rows, newest first
+row,type,mac,rssi,hits,state,when
+0,AIRTAG,02:00:00:00:00:01,-53,3,here,12:34
+1,CAMERA,02:00:00:00:00:02,-85,1,gone,12:30

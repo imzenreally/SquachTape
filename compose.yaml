@@ -1,0 +1,33 @@
+services:
+  companion:
+    build:
+      context: .
+      network: none
+      pull: false
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    ports:
+      - "127.0.0.1:8797:8797/tcp"
+    networks:
+      private:
+        ipv4_address: 172.30.249.2
+    volumes:
+      - state:/data
+    stop_signal: SIGINT
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "python", "packaging/smoke.py", "--health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+networks:
+  private:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.249.0/29
+volumes:
+  state: {}

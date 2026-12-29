@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SquachWatch</title><link rel="icon" type="image/png" href="/assets/squachwatch.png"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><header><div class="topbar"><div class="brand"><img class="mascot" src="/assets/squachwatch.png" width="72" height="72" alt="SquachWatch pixel mascot wearing sunglasses"><div class="wordmark">SQUACHWARE<small>COMMAND CENTER</small></div></div><nav class="section-nav" aria-label="Workspace"><a href="#log">[ LOG ]</a><a href="#device">[ DEVICE ]</a><button id="historyNav" aria-controls="historyView" aria-pressed="false">HISTORY</button><button id="listsNav" aria-controls="listsView" aria-pressed="false">LISTS</button></nav><span id="status" class="badge">DISCONNECTED</span></div></header>
+<main>
+<p id="collectionWarning" class="warning" role="alert" hidden></p>
+<section id="historyView" class="dashboard" hidden>
+<h1>HISTORY / dashboard host</h1>
+<div class="deck">
+<section class="module"><h2>Stock LOG collection</h2>
+<p id="captureState" role="status">Checking…</p>
+<form id="captureForm" class="controls"><label>Interval · seconds<input id="interval" type="number" required min="15" max="3600" step="1" disabled></label><button id="startCapture" disabled>Start</button><button type="button" id="stopCapture" disabled>Stop</button></form>
+<p id="captureResult" role="status" class="warning"></p>
+<p class="muted">Requires an idle stock USB connection. Start reads now, then 15–3600s after each refresh. Manual reads count too. Stop leaves USB open; disconnect stops collection. No reconnect or backfill.</p></section>
+<section class="module"><h2>Receipt clock / UTC</h2><p id="lastRead"></p><p id="lastAttempt"></p><p class="muted">Dashboard receipt times, not detection times. Stale after 60s even for longer intervals. Nothing inferred between reads.</p><p id="caps"></p></section>
+</div>
+<h2 id="signatureTotal">Categories</h2><div id="categories" class="tiles"></div>
+<p class="muted">Distinct row contents excluding index, not physical devices. Addresses count exact strings per category. Find My / AirTag-like does not prove hardware or ownership.</p>
+<div class="deck"><section><h2>Read trail / latest 50</h2><div id="events" class="trail"></div></section>
+<section><h2>Signatures / latest 100</h2><p class="muted">Reads count accepted snapshots containing the row. Hits are cumulative as received, never added. Board time is verbatim. First / last and reads span each retained signature.</p><div id="signatures" class="trail"></div></section></div>
+</section>
+<section id="listsView" class="dashboard" hidden>
+<h1>LISTS / dashboard host</h1><p>Local only · no board watches or alert changes. Addresses may rotate; no linking across addresses.</p>
+<p class="muted">Anyone with dashboard access can view and edit these lists. Entries survive history expiry.</p>
+<p id="listResult" role="status" class="warning"></p>
+<div class="deck"><section class="module"><h2>Equipment inventory</h2><p class="muted">Manually verified by you, not identified by radio. An exact row is optional.</p>
+<button data-add="equipment" disabled>Add equipment</button><div id="equipment"></div></section>
+<section class="module"><h2>Local watchlist</h2><p id="matchSource"></p><p class="muted">All accepted rows, including hidden and gone. A row match does not mean present. AIRTAG = Find My / AirTag-like.</p>
+<div class="controls"><button data-add="exact" disabled>Add exact</button><button data-add="category" disabled>Add category</button></div><div id="watches"></div></section></div>
+</section>
+<dialog id="editor" aria-labelledby="editorTitle"><h2 id="editorTitle"></h2>
+<form id="itemForm"><fieldset id="itemFields">
+<label>Name<input id="itemName" required maxlength="80" autocomplete="off"></label>
+<label>Target<select id="itemTarget"></select></label><p id="targetText"></p>
+<label class="check-label" id="verifyLabel"><input type="checkbox" id="verified">I manually verified this equipment and any selected address.</label>
+<p id="itemError" class="warning" role="alert"></p><div class="controls"><button id="saveItem">Save locally</button><button id="cancelItem" type="button">Cancel</button></div>
+</fieldset></form></dialog>
+<div id="logView">
+<p id="feedback" role="alert" hidden></p>
+<div id="log" class="log-context"><span id="logSource">Checking LOG…</span><span class="scope">All rows · including hidden</span></div>
+<section class="stats" aria-label="All accepted LOG rows, including hidden rows">
+  <div>LOG ROWS<strong id="logTotal">—</strong></div>
+  <div>HERE<strong id="logHere">—</strong></div>
+  <div>FIND MY ROWS<strong id="logFind">—</strong></div>
+</section>
+<div class="workspace">
+<section class="list-panel" aria-label="Received detection records">
+<div class="stripe"><span class="ordinal">01 /</span><h2 class="window-title">LOG / received observations</h2><span id="feedStatus"></span></div>
+<div class="quick" role="group" aria-label="Quick filters">
+  <button id="quickAll">All</button><button id="quickHere">Here</button><button id="quickPinned">Pinned</button>
+</div>
+<section class="toolbar" aria-label="Find detections"><label class="search">Search<input type="search" id="search" placeholder="Find a row…" title="Address, type, local alias" autocomplete="off"></label><label>Type<select id="type"><option value="">All types</option></select></label><label>Presence<select id="presence"><option value="">All states</option><option value="here">Here</option><option value="gone">Gone</option></select></label><label>Sort<select id="sort"><option value="row">Received</option><option value="rssi">Best RSSI</option><option value="hits">Most hits</option><option value="alias">Alias / MAC</option><option value="type">Type</option></select></label></section>
+<div id="records"></div><div id="empty" class="empty">Checking for received records…</div>
+<div class="list-meta"><span id="count">0 records</span><div class="exports"><a href="/api/export.json" download>Export all JSON</a><a href="/api/export.csv" download>Export all CSV</a></div></div>
+<details id="localTools" class="local-tools"><summary>Computer-local workspace · filters / bulk actions</summary>
+<p class="muted">Saved on the dashboard host, not the board or this browser. Exact addresses may rotate. Hiding never suppresses board alerts. No records are deleted.</p>
+<div class="local-filter-grid"><label>Tag filter<input id="tagFilter" maxlength="32" placeholder="Exact tag"></label><label class="check-label"><input id="pinnedOnly" type="checkbox">Pinned only</label><label class="check-label"><input id="showHidden" type="checkbox">Show hidden</label></div>
+<div class="saved-tools"><label>Saved filters<select id="savedFilters"><option value="">Choose saved filter</option></select></label><button id="applySaved" type="button">Apply saved</button><button id="deleteSaved" type="button">Delete saved</button><label>Filter name<input id="filterName" maxlength="40" placeholder="Office view"></label><button id="saveLocalFilter" type="button">Save current filters</button><button id="resetFilters" type="button">Reset filters</button></div>
+<div class="bulk-tools"><button id="selectShown" type="button">Select shown</button><button id="clearSelection" type="button">Clear selection</button><label>Replace selected tags<input id="bulkTags" maxlength="394" placeholder="office, review"></label><button id="tagSelected" type="button">Set selected tags</button><button id="hideSelected" type="button">Hide selected locally</button><button id="unhideSelected" type="button">Unhide selected</button><button id="undoHide" type="button" disabled>Undo last hide</button><button id="exportSelectedJson" type="button">Export selected JSON</button><button id="exportSelectedCsv" type="button">Export selected CSV</button></div>
+<p id="selectionInfo" role="status" class="muted">0 selected (including outside filters). Maximum 100 per action.</p></details>
+</section>
+<div class="inspector">
+<div class="stripe"><h2>02 / INSPECTOR</h2><button id="returnFeed">↑ Back to log</button></div>
+<aside id="detail" aria-label="Selected detection" tabindex="-1"></aside>
+</div></div>
+<section id="device" class="connection" aria-label="Connection"><div><h1>DEVICE / read status</h1><p id="connectionInfo">No board connected. No live data.</p><p id="readInfo" class="muted">Connect once, then refresh without reopening USB.</p></div><div class="actions"><button id="connect">Connect USB</button><button id="refresh" disabled>Refresh log</button><button id="disconnect" disabled>Disconnect</button></div></section>
+<details class="connection-help"><summary>Connection safety / capabilities</summary><div id="notice" role="status" class="notice">Stock firmware: read-only. Local aliases do not suppress alerts.</div></details>
+<section id="boardPanel" class="board-panel" aria-label="Board management state" hidden><div class="board-heading"><h2>Board management</h2><span id="managementBadge" class="badge">BLOCKED</span></div><p id="managementInfo" class="muted"></p><p id="mutationOutcome" role="status"></p><div class="board-grid"><form id="settingsForm"><h3>Alert settings</h3><label for="alertFilter">Minimum confidence filter</label><select id="alertFilter"><option value="0">0 · all confidence levels</option><option value="1">1 · medium confidence and above</option><option value="2">2 · high confidence only</option></select><button id="saveFilter" type="button">Apply filter</button><label for="autoquiet">Autoquiet · board setting</label><select id="autoquiet"><option value="0">Off</option><option value="5">After 5 alerts</option><option value="10">After 10 alerts</option></select><button id="saveAutoquiet" type="button">Apply autoquiet</button><p class="muted">One setting per confirmed action. verified_nvs is checked commit/read-back, not a power-loss guarantee; unchanged_unverified does not prove durability.</p></form><section><h3>Session watch</h3><p id="watchTarget" class="address"></p><button id="clearWatch" type="button">Clear current watch</button><p class="muted">One session-only slot. Replacing a watch requires a fresh state check and explicit confirmation. It is not saved across reboot.</p><h3>Stored ignore records</h3><div id="ignoreRecords"></div><p class="muted">MAC-global, including reverse-compatible matching. This is not device ownership or an identity across rotating addresses.</p><h3>Snoozes · read-only</h3><div id="snoozeRecords" class="muted"></div></section></div></section>
+</div><footer><span>Unofficial manager · SquachWatch upstream art / INFO · GPLv3</span><span>Rows are observations, not unique physical devices. Board times are verbatim; date and timezone unknown. No endorsement implied.</span></footer></main>
+<template id="detailsTemplate">
+<div class="readout">
+  <div class="read-line"><span id="seen"></span><span id="rowNumber"></span></div>
+  <h2 id="subject"></h2>
+  <div id="reading"></div>
+  <div class="read-line"><span id="boardHits"></span><span id="grade"></span></div>
+</div><p class="eyebrow">RECEIVED ADDRESS</p><p class="address" id="detailMac"></p>
+<p id="addressWarning" class="warning" hidden>Noncanonical address received. Preserved exactly; do not use it as a board-write identity.</p>
+<p id="draftStatus" class="warning" role="status" hidden></p>
+<details id="hostConflict" class="host-conflict" hidden><summary>Review current host values</summary><pre id="hostConflictValues"></pre></details>
+<div id="draftActions" class="draft-actions" hidden><button id="discardDraft" type="button">Discard this record's drafts</button><button id="keepDraft" type="button" hidden>Keep draft / acknowledge host changes</button></div>
+<p id="draftPolicy" class="muted" hidden>Discard replaces all this record's unsaved fields (including alias / pin) with host values. Keep only acknowledges host changes; Save is still required.</p>
+<form id="aliasForm"><label for="aliasInput">Local name / alias · dashboard host only</label><input id="aliasInput" maxlength="80" autocomplete="off" placeholder="Add a familiar label"><button type="submit">Save local alias</button><p class="muted">Clear to remove. Exact address only; may rotate. Local labels never mute board alerts.</p></form>
+<form id="localForm"><h3>Computer-local workspace</h3><label for="notesInput">Local notes</label><textarea id="notesInput" maxlength="1000" rows="3"></textarea><label for="tagsInput">Local tags · comma-separated</label><input id="tagsInput" maxlength="394" placeholder="office, review"><label class="check-label"><input id="pinInput" type="checkbox">Pinned locally</label><button type="submit">Save local notes / tags / pin</button><button id="toggleHidden" type="button">Hide locally</button><p class="muted">Host-local, not stable physical identity. Reversible via Show hidden; never suppresses board alerts.</p></form>
+<details class="received-fields"><summary>Received fields / identifiers</summary><dl id="fields"></dl></details>
+<details class="management" aria-label="Board management"><summary>Board management <span class="badge">UNAVAILABLE</span></summary><div class="write-controls"><button disabled>Ignore</button><button disabled>Unignore</button><button disabled>Watch</button><button disabled>Unwatch</button><button disabled>Alert settings</button></div><p id="capReason" class="muted"></p><p class="muted">Ignored: unavailable · Watched: unavailable · Alert settings: unavailable</p></details>
+</template>
+</body></html>
