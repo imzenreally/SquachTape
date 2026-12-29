@@ -18,7 +18,7 @@ const drafts = new Map();
 const aliasSaving = new Set();
 const localSaving = new Set();
 // Session-only drafts belong to this exact received record and source, not just a MAC.
-const draftKey = (r, data = state) => JSON.stringify([data.source, data.identity, data.management && data.management.boot, r.id || null, r.row, r.mac]);
+const draftKey = (r, data = state) => JSON.stringify([data.source, data.identity, data.management && data.management.boot, data.management ? r.id || null : null, r.row, r.mac]);
 const hostFields = r => ({alias:r.alias, notes:r.local.notes, tags:r.local.tags.join(', '), pinned:r.local.pinned});
 const key = record => record.id || `${record.row}|${record.mac}`;
 const node = (tag, text, cls) => {
@@ -37,6 +37,134 @@ async function post(path, body = {}, signal) {
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
   return data;
 }
+// Only /state binds the board snapshot to a LOG and a known read age.
+// Never revive an older Trust response or infer a match from a type/address.
+let boardRead = {}, boardExpiry;
+const unknown = 'unavailable';
+const yesNo = flag => flag===true ? 'yes' : flag===false ? 'no' : unknown;
+const countValue = n => Number.isSafeInteger(n) && n>=0 ? n : unknown;
+function boardSummary() {
+  const b=state?.board;
+  if (!stateOffline && state?.board_refreshing===true) {
+    return {badge:'REFRESHING',text:'USB read in progress · Board details pending · Writes blocked'};
+  }
+  const stale=stateOffline || state?.status==='stale' || (b?.available && state.status!=='live');
+  const unavailable={badge:stale?'STALE':'UNAVAILABLE',
+    text:'Station verification, Ignore, Watch and settings UNKNOWN · Writes blocked'};
+  if (stale || b?.available!==true) return unavailable;
+  if (b.verified!==true || b.station_verified!==true || b.writes!==false || !['office-r1','office-r2','office-r3','office-r4'].includes(b.build)) {
+    const station=b.station_verified===false?'Station unverified':'Station verification UNKNOWN';
+    return {badge:'UNVERIFIED',text:station+' · Ignore, Watch and settings UNKNOWN · Writes blocked'};
+  }
+  const filter=b.settings?.alert_filter, quiet=b.settings?.autoquiet;
+  const levels=['all','medium and above','high only'];
+  const fields=[['Alert filter',[0,1,2].includes(filter)?`${filter} (${levels[filter]})`:unknown],
+    ['Autoquiet',quiet===0?'0 (off)':[5,10].includes(quiet)?`${quiet} alerts`:unknown],
+    ['Ignore count',countValue(b.ignore_count)],
+    ['Watch',b.watch_active===true?'active':b.watch_active===false?'inactive':unknown],
+    ['Matched',countValue(b.matched_count)],['Vendor data',b.vendor_available===true?'available':b.vendor_available===false?'not supplied':unknown]];
+  if ('ignore_capacity' in b) fields.push(['Ignore capacity',countValue(b.ignore_capacity)]);
+  if ('snooze_count' in b) fields.push(['Snooze count',countValue(b.snooze_count)]);
+  if ('watch_radio' in b && b.watch_radio!=null) {
+    fields.push(['Watch radio',typeof b.watch_radio==='string' && /^(ble|wifi)$/i.test(b.watch_radio) ? b.watch_radio : unknown]);
+  }
+  const partial=b.partial===true || b.matched_count!==state.records.length || fields.some(([,v])=>v===unknown);
+  return {verified:true, vendors:b.vendor_available===true, badge:partial?'PARTIAL':'VERIFIED',
+    text:`Station verified · ${b.build} · Read only · Writes blocked\n`+fields.map(pair=>pair.join(': ')).join(' · ')+
+      (['office-r3','office-r4'].includes(b.build)?'\nDetection details match the log. Watch and suppression remain live.':
+       b.build==='office-r2'?'\nRows sampled separately; not an atomic snapshot. Suppression reflects live RAM only.':'\nThe CYD sends device details in pages. They may be newer than the log.')};
+}
+function vendorOf(r) {
+  const legacy=state?.management?.ready && !stateOffline && state.status==='live';
+  if (!(boardRead.vendors || legacy) || typeof r?.vendor!=='string' || !r.vendor.trim()) return '';
+  return safeVendor(r.vendor);
+}
+function safeVendor(vendor) {
+  if (typeof vendor!=='string' || /(?:[0-9a-f]{16}|(?:d:[0-9]+:|i:|w:(?:ble|wifi):)[0-9a-f]{12})/i.test(vendor)) return '';
+  return vendor.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+    c => (c.charCodeAt(0)>255?'\\u':'\\x')+c.charCodeAt(0).toString(16).padStart(2,'0').toUpperCase());
+}
+const kindLabel = r => [r.type,vendorOf(r)].filter(Boolean).join(' · ');
+const displayLabel = r => [r.alias,kindLabel(r)].filter(Boolean).join(' · ');
+function confidenceOf(r) {
+  if (state.management && r.confidence_info) return r.confidence_info;
+  if (boardRead.verified && [0,1,2].includes(r.board_confidence)) {
+    const label=['LOW','MEDIUM','HIGH'][r.board_confidence];
+    return {label,explanation:r.confidence_info?.label===label ? r.confidence_info.explanation : 'Reported by the board for this sighting.'};
+  }
+  return {label:'UNKNOWN',explanation:'No verified confidence available for this sighting.'};
+}
+function boardFlags(r) {
+  return `Ignored: ${yesNo(boardRead.verified && r ? r.board_ignored : null)} · Watched: ${yesNo(boardRead.verified && r ? r.board_watched : null)}`;
+}
+function recordBoardInfo(r) {
+  const rows=[boardRead.text,boardRead.usb,boardFlags(r)].filter(Boolean);
+  if (boardRead.verified) {
+    if ('board_type_code' in r) rows.push(`Type code: ${countValue(r.board_type_code)}`);
+    if ('board_snoozed' in r) rows.push(`Snoozed: ${yesNo(r.board_snoozed)}`);
+    if ('board_snooze_always' in r) rows.push(`Snooze always: ${yesNo(r.board_snooze_always)}`);
+    if ('board_snooze_remaining_ms' in r) {
+      const ms=countValue(r.board_snooze_remaining_ms);
+      rows.push(`Snooze remaining: ${ms===unknown ? unknown : ms+' ms at capture'}`);
+    }
+    if ('board_watchable' in r || 'board_writable' in r) {
+      rows.push('Device capability only, not permission');
+      if ('board_watchable' in r) rows.push(`Watchable: ${yesNo(r.board_watchable)}`);
+      if ('board_writable' in r) rows.push(`Writable: ${yesNo(r.board_writable)}`);
+    }
+  }
+  if (boardRead.verified && ['office-r2','office-r3','office-r4'].includes(state.board.build) && 'board_channel' in r) {
+    rows.push(`Channel: ${countValue(r.board_channel)}`);
+    const units=r.board_restored===true?'epoch seconds (restored)':'wrapping uptime ms';
+    rows.push(`First seen (raw): ${countValue(r.board_first_seen_raw)} ${units}`);
+    rows.push('Name and alert queue: not provided');
+  } else rows.push('Channel, name and alert queue: not provided');
+  return rows.join('\n');
+}
+function usbSummary() {
+  const h=state.usb_health;
+  if (stateOffline || (!h?.attempts && !boardRead.verified && !state.board_refreshing)) return '';
+  const status=boardRead.badge==='VERIFIED'?'COMPLETE':boardRead.badge;
+  const coverage=boardRead.verified ? ` · ${countValue(state.board.matched_count)}/${state.records.length} LOG rows matched` : '';
+  const heading=`USB board details: ${status}${coverage}`;
+  if (!h?.attempts) return heading;
+  const n=k=>countValue(h[k]);
+  return `${heading}\nThis connection: ${n('attempts')} attempts · ${n('verified')} complete · ${n('partial')} partial · ${n('failed')} failed\n`+
+    `${h.unit==='rows' || ['office-r2','office-r3','office-r4'].includes(state.board?.build)?'Rows':'Pages'}: ${n('pages_ok')} OK · ${n('pages_failed')} missed · ${n('retries')} retries · ${n('recovered')} recovered\nLast attempt: ${n('last_ms')} ms`+
+    (h.reason && h.stage ? ` · ${h.stage.replaceAll('_',' ')}: ${h.reason.replaceAll('_',' ')}\nRow checksum errors: ${h.crc_events || 0} · No bytes: ${h.diag_silence || 0} · Count changes: ${(h.diag_log_growth || 0)+(h.diag_count_change || 0)}` : '');
+}
+let vendorExpiry, stateAt, stateDisplayedAt;
+function historicalVendor(record) {
+  clearTimeout(vendorExpiry);
+  if (!boardRead.verified || state.board.partial!==true || state.busy || record.vendor!=null ||
+      !Array.isArray(state.last_known) || !Number.isFinite(state.last_received)) return '';
+  const prior=state.last_known.find(v=>v.row===record.row);
+  if (!Number.isFinite(prior?.received) || prior.received>state.last_received) return '';
+  const left=(60-state.age_seconds-(state.last_received-prior.received))*1000-(performance.now()-stateDisplayedAt);
+  const label=safeVendor(prior.vendor);
+  if (left<=0 || !label) return '';
+  vendorExpiry=setTimeout(renderDetail,Math.ceil(left));
+  return `Last known vendor: ${label} · Historical only, not current · LOG received ${new Date(prior.received*1000).toISOString()}`;
+}
+function renderBoardRead() {
+  clearTimeout(boardExpiry);
+  boardRead=boardSummary();
+  if (boardRead.verified) {
+    // A slow or failed next poll must not extend a verified snapshot.
+    const snapshot=state, epoch=stateEpoch;
+    boardExpiry=setTimeout(()=>{
+      if (state===snapshot && !stateOffline) update({...snapshot,status:'stale',age_seconds:null},epoch);
+    },(60-state.age_seconds)*1000+1);
+  }
+  const usb=usbSummary();
+  $('scanUsb').hidden=!usb;
+  $('scanUsb').textContent=usb;
+  boardRead.usb=usb;
+  const text=`${boardRead.badge} · ${boardRead.text}`+(usb?'\n'+usb:'');
+  $('trustBoard').textContent=text;
+  $('deviceBoard').hidden=!!state.management || !state.board;
+  $('deviceBoard').textContent=text;
+}
 function filteredRecords() {
   if (!state) return [];
   const search = $('search').value.trim().toLowerCase();
@@ -45,7 +173,7 @@ function filteredRecords() {
     (!$('showHidden').checked && r.local.hidden ? false : true) &&
     (!$('pinnedOnly').checked || r.local.pinned) &&
     (!$('tagFilter').value.trim() || r.local.tags.includes($('tagFilter').value.trim())) &&
-    (!search || [r.mac, r.alias, r.type, r.state, r.when, r.local.notes, ...r.local.tags].join(' ').toLowerCase().includes(search)) &&
+    (!search || [r.mac, r.alias, r.type, vendorOf(r), r.state, r.when, r.local.notes, ...r.local.tags].join(' ').toLowerCase().includes(search)) &&
     (!$('type').value || r.type === $('type').value) &&
     (!$('presence').value || r.state === $('presence').value));
   const sort = $('sort').value;
@@ -123,8 +251,8 @@ function renderList() {
     button.dataset.kind = record.type;
     button.setAttribute('aria-pressed', String(key(record) === selected));
     const identity = node('span');
-    identity.append(node('span', (record.local.pinned ? '★ ' : '') + record.type, 'kind'));
-    const confidence = record.confidence_info || {label:'UNKNOWN',source:'not_exported'};
+    identity.append(node('span', (record.local.pinned ? '★ ' : '') + kindLabel(record), 'kind'));
+    const confidence = confidenceOf(record);
     identity.append(node('span', `Confidence ${confidence.label}`, 'confidence '+confidence.label.toLowerCase()));
     identity.append(node('strong', record.alias || record.mac),trustChip(record));
     if (record.alias) identity.append(node('span', 'Local name', 'local-marker'));
@@ -216,7 +344,8 @@ function renderDetail() {
     $('detail').replaceChildren(node('h2', 'Record details'), node('p', 'No selected record in the current received log.', 'muted'));
     return;
   }
-  const next = JSON.stringify([record, state.capabilities, state.management && state.management.boot, draftKey(record)]);
+  const historical=historicalVendor(record);
+  const next = JSON.stringify([record, boardRead, historical, state.capabilities, state.management && state.management.boot, draftKey(record)]);
   if (next === detailFingerprint) return;
   const scope = draftKey(record);
   const sameInspector = $('detail').dataset.draftKey === scope;
@@ -232,13 +361,13 @@ function renderDetail() {
   $('addressWarning').hidden = record.address_valid;
   const fields = [['Type', record.type], ['RSSI', `${record.rssi} dBm`], ['Hits', record.hits],
     ['Presence', record.state], ['Received time', record.when], ['Date / timezone', 'Not provided'],
-    ['Temporary row', record.row], ['Board-issued record ID', record.id || 'Not provided']];
+    ['Temporary row', record.row], ['Vendor', vendorOf(record) || unknown]];
   fields.forEach(([label, value]) => $('fields').append(node('dt', label), node('dd', String(value))));
-  const confidence = record.confidence_info || {label:'UNKNOWN', explanation:'Not exported by this source.'};
+  const confidence = confidenceOf(record);
   $('seen').textContent = `● ${record.state.toUpperCase()} · ${record.when}`;
   $('seen').classList.toggle('here', record.state === 'here');
   $('rowNumber').textContent = `ROW ${record.row}`;
-  $('subject').textContent = record.alias ? `${record.alias} · ${record.type}` : record.type;
+  $('subject').textContent = displayLabel(record);
   $('reading').append(node('span', String(record.rssi)), node('small', ' dBm'));
   $('reading').after(meter(record.rssi));
   $('boardHits').textContent = `${record.hits} board ${record.hits === 1 ? 'hit' : 'hits'}`;
@@ -256,8 +385,8 @@ function renderDetail() {
     info.append(node('p',record.type_info.explanation),node('p',record.type_info.limitation,'muted'),
       node('p',`Source: SquachWatch ${record.type_info.source_commit.slice(0,12)} · GPLv3. Not the actual match reason.`,'muted'));
   } else info.append(node('p','No pinned general INFO is available for this received type.','muted'));
-  const vendor = typeof record.vendor === 'string' ? record.vendor.replace(/[\u0000-\u001f\u007f]/g, c => `\\x${c.charCodeAt(0).toString(16).padStart(2,'0').toUpperCase()}`) : null;
-  info.append(node('p',`Vendor: ${vendor !== null ? (vendor || '(empty label from board)') : 'not exported'}. Actual signature/match reason: not exported. No local OUI or name classifier is substituted.`,'muted'));
+  const vendor = vendorOf(record);
+  info.append(node('p',`Vendor: ${vendor || unknown}. Actual signature/match reason: not exported. No local OUI or name classifier is substituted.`,'muted'));
   $('detail').querySelector('.received-fields').after(info);
   $('aliasInput').value = values.alias;
   $('notesInput').value = values.notes;
@@ -297,7 +426,15 @@ function renderDetail() {
   });
   $('toggleHidden').addEventListener('click', () => localChange([record.mac], {hidden:!record.local.hidden}));
   $('capReason').textContent = state.capabilities.reason;
-  if (state.management && record.id) {
+  if (!state.management) {
+    const panel=$('detail').querySelector('.management');
+    panel.querySelector('.badge').textContent=boardRead.badge;
+    $('recordBoard').textContent=recordBoardInfo(record);
+    $('lastVendor').textContent=historical;
+    $('lastVendor').hidden=!historical;
+    if (state.board?.available) $('capReason').textContent='Local labels never suppress board alerts.';
+    if (boardRead.verified && !sameInspector) panel.open=true;
+  } else if (record.id) {
     $('detail').querySelector('.management').open = true;
     const controls = $('detail').querySelector('.write-controls');
     controls.replaceChildren();
@@ -323,11 +460,11 @@ function renderDetail() {
     const raw = {alias:$('aliasInput').value};
     aliasSaving.add(scope); draftStatus();
     try {
-      const epoch = stateEpoch;
+      const epoch = stateEpoch, requestedAt = performance.now();
       const updated = await post('/api/alias', {mac: record.mac, alias:raw.alias});
       settleDraft(scope, raw, updated);
       fingerprint = '';
-      update(updated, epoch);
+      update(updated, epoch, requestedAt);
       message('Local alias saved on this computer. No board command was sent.');
     } catch (error) {message(error.message);}
     finally {aliasSaving.delete(scope); draftStatus();}
@@ -342,8 +479,13 @@ function renderDetail() {
     if (typeof focus.start === 'number') $(focus.id).setSelectionRange(focus.start, focus.end);
   }
 }
-function update(data, epoch) {
+function update(data, epoch, requestedAt=performance.now()) {
   if (epoch !== stateEpoch || checkingState) return;
+  // A delayed reply must not resurrect details after a newer lock or refresh.
+  if (requestedAt <= stateAt) return;
+  if (data.board?.available && Number.isFinite(data.age_seconds) && data.age_seconds>=0) {
+    data={...data,age_seconds:data.age_seconds+(performance.now()-requestedAt)/1000};
+  }
   if (data.status==='live' && (!data.connected || !data.complete || data.error || data.locked ||
       !Number.isFinite(data.age_seconds) || data.age_seconds<0 || data.age_seconds>60)) {
     data={...data,status:'stale'};
@@ -355,6 +497,10 @@ function update(data, epoch) {
   // Don't trust a previous idle can_start while a new operation is busy.
   if (data.busy && !state?.busy) busyConfirmed = false;
   state = data;
+  stateAt = requestedAt;
+  stateDisplayedAt = performance.now();
+  stateOffline = false;
+  renderBoardRead();
   const currentDraftKeys = new Set(data.records.map(r => draftKey(r)));
   for (const scope of drafts.keys()) if (!currentDraftKeys.has(scope)) drafts.delete(scope);
   renderSavedFilters();
@@ -375,9 +521,9 @@ function update(data, epoch) {
   $('connect').title = data.configured ? 'Explicitly open one persistent USB connection' : 'Start with --ssh-host or --local-serial to enable USB';
   $('refresh').disabled = data.busy || !data.connected;
   $('disconnect').disabled = data.busy || !data.connected;
-  $('notice').textContent = (data.error ? `${data.error} ` : '') + data.capabilities.reason;
+  $('notice').textContent = (data.error ? `${data.error} ` : '') + (data.board?.available ? boardRead.text : data.capabilities.reason);
   if (data.busy) $('notice').textContent = 'Read / connection operation in progress. Do not reopen USB. ' + $('notice').textContent;
-  const next = JSON.stringify(data.records);
+  const next = JSON.stringify([data.records,boardRead]);
   if (fingerprint !== next) {
     fingerprint = next;
     const oldType = $('type').value;
@@ -393,7 +539,6 @@ function update(data, epoch) {
   renderDetail();
   renderManagement();
   selectionUI();
-  stateOffline = false;
   showCollection();
 }
 
@@ -448,8 +593,8 @@ async function manage(op,value,id) {
   try {
     const response = await post('/api/manage',payload);
     message('Request accepted: '+response.outcome+'. Not confirmed until acknowledgement and read-back.');
-    const epoch = stateEpoch;
-    const result = await fetch('/api/state'); update(await result.json(), epoch);
+    const epoch = stateEpoch, requestedAt = performance.now();
+    const result = await fetch('/api/state'); update(await result.json(), epoch, requestedAt);
   } catch (error) {message(error.message);}
   finally {mutationPending = false; detailFingerprint = ''; boardFingerprint = '';}
 }
@@ -459,28 +604,37 @@ $('clearWatch').addEventListener('click',() => {
   if (state.management && state.management.state.watch.id) manage('WATCH',0,state.management.state.watch.id);
 });
 function unverifiedState(checking) {
+  // Invalidate every request already in flight, including local edits.
+  // Leave the poll epoch intact so the next scheduled poll can recover.
+  stateAt = performance.now();
   stateOffline = true;
+  if (state && (state.board || state.management)) {
+    renderBoardRead();
+    fingerprint = '';
+    renderList(); renderDetail();
+  }
   $('status').textContent = checking ? 'CHECKING' : 'APP OFFLINE';
   $('status').className = 'badge';
   $('feedStatus').textContent = checking ? 'CHECKING' : 'OFFLINE';
   $('logSource').textContent = (state?.complete ? 'Retained LOG · ' : '') + (checking ? 'checking read age' : 'app offline');
   $('readInfo').textContent = 'Read age unknown';
+  $('notice').textContent = 'Current capabilities unknown · Writes blocked';
   $('connectionInfo').textContent = checking ? 'Checking USB and last read…' : 'Local app unreachable. Displayed records are not live.';
   ['connect', 'refresh', 'disconnect'].forEach(id => $(id).disabled = true);
   document.querySelectorAll('[data-management-action],#saveFilter,#saveAutoquiet,#clearWatch,#alertFilter,#autoquiet').forEach(b => b.disabled = true);
   showCollection();
 }
 async function poll() {
-  const epoch = stateEpoch;
+  const epoch = stateEpoch, requestedAt = performance.now();
   try {
     const response = await fetch('/api/state', {cache: 'no-store', signal:AbortSignal.timeout(8000)});
     if (!response.ok) throw new Error(`Local server returned HTTP ${response.status}`);
     const data = await response.json();
     if (epoch !== stateEpoch) return;
     checkingState = false;
-    update(data, epoch);
+    update(data, epoch, requestedAt);
   } catch (error) {
-    if (epoch !== stateEpoch) return;
+    if (epoch !== stateEpoch || requestedAt <= stateAt) return;
     checkingState = false;
     unverifiedState(false);
     message(error.message);
@@ -495,8 +649,8 @@ async function poll() {
   try {
     message('');
     await post(`/api/${action}`);
-    const epoch = stateEpoch;
-    const response = await fetch('/api/state'); update(await response.json(), epoch);
+    const epoch = stateEpoch, requestedAt = performance.now();
+    const response = await fetch('/api/state'); update(await response.json(), epoch, requestedAt);
   } catch (error) {message(error.message);}
 }));
 const parseTags = value => value.split(',').map(t => t.trim()).filter(Boolean);
@@ -515,11 +669,11 @@ async function localChange(addresses, changes, draftCommit = null) {
   workspacePending = true; selectionUI();
   const newlyHidden = changes.hidden === true ? addresses.filter(a => state.records.some(r => r.mac === a && !r.local.hidden)) : [];
   try {
-    const epoch = stateEpoch;
+    const epoch = stateEpoch, requestedAt = performance.now();
     const data = await post('/api/workspace', {addresses, changes});
     if (changes.hidden === true) undoAddresses = newlyHidden;
     if (draftCommit) settleDraft(draftCommit.scope, draftCommit.raw, data);
-    update(data, epoch);
+    update(data, epoch, requestedAt);
     message(changes.hidden === true ? 'Hidden locally. No records deleted or board alerts suppressed. Undo last hide is in workspace tools.' : 'Computer-local workspace saved on dashboard host. No board command sent.');
     return true;
   } catch (error) {message(error.message); return false;}
@@ -585,8 +739,8 @@ async function saveLocalFilter(remove) {
   if (!name) {message('Choose or enter a filter name.'); return;}
   if (!remove && Object.prototype.hasOwnProperty.call(state.saved_filters, name) && !window.confirm(`Replace saved filter ${name}?`)) return;
   try {
-    const epoch = stateEpoch;
-    update(await post('/api/filters', {name, filter:remove ? null : currentFilters()}), epoch);
+    const epoch = stateEpoch, requestedAt = performance.now();
+    update(await post('/api/filters', {name, filter:remove ? null : currentFilters()}), epoch, requestedAt);
     if (!remove) $('savedFilters').value = name;
     message(remove ? 'Saved filter deleted locally.' : 'Current filters saved on dashboard host. Apply explicitly after reload.');
   } catch (error) {message(error.message);}
@@ -1003,7 +1157,7 @@ function tickRow(step=0) {
   const rows=shownRows();
   rowIndex=(rowIndex+step) % (rows.length || 1);
   const r=rows[rowIndex];
-  $('ticker').textContent=r ? `#${r.row}  ${r.type} / ${r.mac} · ${r.rssi} dBm · ${r.state}` : 'No visible observations';
+  $('ticker').textContent=r ? `#${r.row}  ${displayLabel(r)} / ${r.mac} · ${r.rssi} dBm · ${r.state}` : 'No visible observations';
   $('nextRow').disabled=$('pauseTicker').disabled=rows.length<2;
 }
 $('nextRow').onclick=()=>tickRow(1);
@@ -1044,10 +1198,10 @@ function renderScanner() {
   const types=new Map();
   for (const r of rows) types.set(r.type,(types.get(r.type)||0)+1);
   populate('scanTypes',[...types],([type,n])=>action(`${type} / ${n}`,()=>openLog({type})),'No visible categories.');
-  populate('favorites',favorites,r=>action(`${r.alias||targetLabel(r)} · ${r.state}`,()=>openLog({},r)),'Pin a row in the LOG inspector.');
+  populate('favorites',favorites,r=>action(`${displayLabel(r)} · ${r.mac} · ${r.state}`,()=>openLog({},r)),'Pin a row in the LOG inspector.');
   populate('rack',rows.sort((a,b)=>b.rssi-a.rssi).slice(0,5),r=>{
     const line=node('div');
-    line.append(node('span',`#${r.row} ${r.type}`),meter(r.rssi),node('strong',r.rssi));
+    line.append(node('span',`#${r.row} ${displayLabel(r)}`),meter(r.rssi),node('strong',r.rssi));
     return line;
   },'Awaiting visible rows.');
   renderPairs();
@@ -1097,10 +1251,10 @@ function renderPairs() {
     if (g.reads>=5) labels.push('Frequent');
     if (samples.some((s,i)=>i && Date.parse(s.at)-Date.parse(samples[i-1].at)>=900000)) labels.push('Intermittent');
     if (pattern && !labels.includes(pattern)) continue;
-    if (![g.type,g.mac,r?.alias,...(r?.local.tags||[])].join(' ').toLowerCase().includes(search)) continue;
+    if (![g.type,g.mac,r?.alias,vendorOf(r),...(r?.local.tags||[])].join(' ').toLowerCase().includes(search)) continue;
     const card=node('details'), header=node('summary');
     card.dataset.pair=id; card.open=open.has(id);
-    header.append(node('strong',targetLabel(g)),node('span',`${r?.alias||''} · ${g.rows.length} LOG · ${g.reads??'—'} reads ${labels.join(' / ')}`));
+    header.append(node('strong',[g.type,vendorOf(r),g.mac].filter(Boolean).join(' · ')),node('span',`${r?.alias||''} · ${g.rows.length} LOG · ${g.reads??'—'} reads ${labels.join(' / ')}`));
     header.append(trustChip(g));
     card.append(header);
     if (g.first_seen) card.append(node('p',`${utc(g.first_seen)} → ${utc(g.last_seen)} · ${g.min_rssi} to ${g.max_rssi} dBm`));
@@ -1525,9 +1679,10 @@ function trustCard(row) {
     trustCounts();
   };
   const label=node('label',undefined,'check-label');
-  label.append(check,node('span',targetLabel(row)));
+  label.append(check,node('span',[row.type,row.vendor,row.mac].filter(Boolean).join(' · ')));
   card.append(label,trustChip(row));
   if (row.alias) card.append(node('p','Alias · '+row.alias));
+  if (row.log && boardRead.verified) card.append(node('p','Board · '+row.flags,'muted'));
   if (!row.log) card.append(node('p','Not in current LOG','muted'));
   if (item?.expires_at) card.append(node('p',(item.expired?'Expired ':'Until ')+item.expires_at));
   if (item?.evidence) card.append(node('p','Evidence · '+item.evidence));
@@ -1555,19 +1710,19 @@ function renderTrust(force=false) {
   const filter=$('trustFilter').value, search=$('trustSearch').value.trim().toLowerCase();
   const records=state?.records||[];
   const stamp=JSON.stringify([trustScope,trustFailure,trustData?.revision,trustData?.entries.map(i=>i.effective),filter,search,trustLimit,
-    records.map(r=>[pairId(r),r.alias]),equipment()]);
+    records.map(r=>[pairId(r),r.alias,vendorOf(r),boardFlags(r)]),boardRead,equipment()]);
   if (!force && stamp===trustStamp) return;
   trustStamp=stamp;
   $('trustUnscope').hidden=!trustScope;
   if (trustScope) $('trustUnscope').textContent='Clear exact pair · '+targetLabel(trustScope);
   const pairs=new Map();
-  for (const r of records) pairs.set(pairId(r),{...targetOf(r),alias:r.alias,log:true});
+  for (const r of records) pairs.set(pairId(r),{...targetOf(r),alias:r.alias,vendor:vendorOf(r),flags:boardFlags(r),log:true});
   for (const r of (trustData?.entries||[])) if (!pairs.has(pairId(r))) pairs.set(pairId(r),targetOf(r));
   const matches=!trustData || trustFailure ? [] : [...pairs.values()].filter(r=>{
     if (trustScope && pairId(trustScope)!==pairId(r)) return false;
     const i=trustIndex.get(pairId(r)), status=i?.effective||'unknown';
     return (!filter || filter===status || (filter==='review' && status==='unknown') || (filter==='new' && !i) ||
-      (filter==='expired' && i?.expired)) && [r.type,r.mac,r.alias].join(' ').toLowerCase().includes(search);
+      (filter==='expired' && i?.expired)) && [r.type,r.mac,r.alias,r.vendor].join(' ').toLowerCase().includes(search);
   });
   trustShown=matches.slice(0,trustLimit);
   const visible=new Set(trustShown.map(pairId));

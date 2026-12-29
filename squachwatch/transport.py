@@ -7,13 +7,13 @@ import shlex
 import subprocess
 import sys
 import threading
-from .sqm_wire import PROFILE, validate_command, Decoder, ProtocolError
+from .sqm_wire import PROFILE, OFFICE_PROFILES, COMPACT_BUILDS, validate_command, Decoder, ProtocolError, office_response, reserve_challenge
 
 
 class PersistentTransport:
     def __init__(self, host=None, port='/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0',
                  local=False, timeout=40, argv=None, profile=None):
-        if profile not in (None, PROFILE):
+        if profile not in (None, PROFILE, *OFFICE_PROFILES):
             raise ValueError('Unsupported management profile')
         self.profile = profile
         if host is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', host):
@@ -69,7 +69,17 @@ class PersistentTransport:
             self.close()
             raise TimeoutError('Worker timed out; disconnected without retry')
         if 'error' in message:
+            if (self.profile in OFFICE_PROFILES and 'protocol_code' in message
+                    and self.sequence and type(message.get('id')) is int and message['id'] == self.sequence):
+                if self.profile in COMPACT_BUILDS and message['protocol_code'] == 'r2_row_crc':
+                    return message  # revalidate failed bytes against this exact outstanding request
+                failure = ProtocolError('Office snapshot refused', message['protocol_code'])
+                if self.profile not in COMPACT_BUILDS and failure.code == 'office_transmission':
+                    failure.list_evidence = message.get('list_evidence')
+                raise failure
             self.close()
+            if self.profile in OFFICE_PROFILES:
+                raise RuntimeError('Uncorrelated office worker failure')
             if 'protocol_code' in message:
                 raise ProtocolError(message['error'], message['protocol_code'])
             raise RuntimeError(message['error'])
@@ -94,18 +104,29 @@ class PersistentTransport:
         with self.lock:
             if not self.connected:
                 raise RuntimeError('Transport is disconnected')
+            reserve_challenge(self, request)
             self.sequence += 1
             try:
                 self.process.stdin.write(json.dumps({'id': self.sequence, 'command': command}) + '\n')
                 self.process.stdin.flush()
                 reply = self._receive(min(self.timeout, 12))
-                if reply.get('id') != self.sequence or not isinstance(reply.get('text'), str):
+                if 'error' in reply:
+                    if request and request.get('index') is not None and set(reply) == {'error','protocol_code','capture','id'}:
+                        office_response(request, reply['capture'].encode('utf-8'))
+                    raise ProtocolError('Inconsistent worker refusal')
+                if type(reply.get('id')) is not int or reply['id'] != self.sequence or not isinstance(reply.get('text'), str):
                     raise RuntimeError('Worker response mismatch')
-                if request:
+                if request and self.profile in OFFICE_PROFILES:
+                    office_response(request, reply['text'].encode('utf-8'))
+                elif request:
                     decoder = Decoder(request['rid'], request['boot'], request['op'])
                     decoder.feed(reply['text'].encode('utf-8'))
                     decoder.finish()
                 return reply['text']
+            except ProtocolError:
+                if self.profile not in OFFICE_PROFILES:
+                    self.close()
+                raise
             except Exception:
                 self.close()
                 raise

@@ -2,11 +2,13 @@
 
 A local flight recorder for SquachWatch. View live USB reads, review saved sessions and annotate familiar signals without a cloud account or custom firmware. This unofficial companion counts observations, not people or physical devices.
 
-![SquachTape 2.9 SCAN home screen with signal meters and the last hour of reads](docs/scan-2.9.png)
+![R4 telemetry showing a synthetic camera vendor and confidence in the inspector](docs/r4-telemetry.png)
 
 *Offline previews use synthetic observations, addresses and simulated read activity.*
 
-<details><summary>Preview the observation log and Trust Center</summary>
+<details><summary>Preview the SCAN dashboard, observation log and Trust Center</summary>
+
+![SCAN home screen with signal meters and the last hour of reads](docs/scan-2.9.png)
 
 ![SquachTape log and observation inspector](docs/command-center.png)
 
@@ -18,7 +20,7 @@ A local flight recorder for SquachWatch. View live USB reads, review saved sessi
 
 Run `docker compose up -d --build` from the source root. Open [the offline demo](http://127.0.0.1:8797/) at that exact address. It has no USB access. For a Linux device and volume setup see [the deployment guide](DISTRIBUTION.md).
 
-**Upgrading to 2.9?** Stop recording, shut down the companion, then back up and verify the entire private state directory or volume before replacing the application. The first history write can upgrade SQLite. Older versions cannot open an upgraded database. To roll back, stop the new version, preserve its state separately, then restore the complete matching pre-upgrade backup and previous application together. Do not point two instances at one volume or USB port.
+**Upgrading?** Stop recording, shut down the companion, then back up and verify the entire private state directory or volume before replacing the application. The first history write can upgrade SQLite. Older versions cannot open an upgraded database. To roll back, stop the new version, preserve its state separately, then restore the complete matching pre-upgrade backup and previous application together. Do not point two instances at one volume or USB port.
 
 Named recordings store the latest 256 reports in `recordings.json` independently of database expiry. Keep this file private alongside SQLite and workspace files. A restart interrupts a recording; it never starts a new one. New detail charts do not reconstruct earlier observations. See [Scanner and groups](UI28.md), [Analytics](ANALYTICS.md) and [Recording reports](RECORDINGS.md).
 
@@ -56,6 +58,12 @@ One server per private `--state-dir` (default `~/.local/share/squachwatch-usb-ma
 - `collection.sqlite3` holds history, events, local watches and equipment inventory. Verification is your assertion. Addresses can rotate or be shared; a Find My / AirTag-like row does not identify a physical device or owner. Exact watches compare received type and address, category watches compare type. Neither changes the board.
 - **History retention:** `--retention-days 30` by default, integer 1–365, set on each launch. Up to 10,000 observation signatures and 2,000 events. Age uses the last dashboard observation or event, not the board's raw time. Expired rows disappear from reads and are pruned on a subsequent successful write, not securely erased. Shortening retention can permanently remove history. Watches, inventory, aliases, workspace, exports and backups do **not** expire with history.
 - Protect the entire directory, screenshots and exports as private. Stop before backing up; include SQLite sidecars. Do not put data into source archives or images.
+
+## Optional R4 telemetry
+
+[Build the R4 firmware and connect a matching reader](https://github.com/imzenreally/SquachTape/tree/main/firmware). Stock mode and the demo do not require a flash. R4 pairs a frozen detection list with verified manufacturer labels and reports USB health separately from basic LOG success. A clean recording stop preserves fresh labels, not stale ones. A late response cannot override a newer lock or offline state.
+
+The R4 reader does not send management writes. **The firmware itself still accepts USB management commands** when unlocked. Protect physical and serial access. This experimental build is not a reliability guarantee.
 
 ## Hardware is separate
 

@@ -50,37 +50,8 @@ def device(r,full=False):
     return r
 
 
-class Adapter:
-    def __init__(self,transport):
-        self.transport=transport; self.rid=0; self.boot=None; self.caps=None
-        self.ready=False; self.records=[]; self.state=None; self.last_read=None
-        self.outcome=None
-
-    def call(self,op,*args):
-        self.rid+=1
-        if self.rid>4294967295: raise ProtocolError('Request id exhausted; reconnect explicitly')
-        cmd=(f'SQM1 {self.rid} CAPS' if op=='CAPS' else
-             f'SQM1 {self.rid} {self.boot} {op}'+(' '+' '.join(str(a) for a in args) if args else ''))
-        validate_command(cmd,PROFILE)
-        decoder=Decoder(self.rid,None if op=='CAPS' else self.boot,op)
-        try:
-            text=self.transport.request(cmd)
-            decoder.feed(text.encode('utf-8'))
-            return decoder.finish()
-        except Exception:
-            self.ready=False
-            raise
-
-    def negotiate(self):
-        caps=self.call('CAPS')[0]
-        require(caps.get('build')==PROFILE and caps.get('board')=='cyd-next','Unreviewed firmware profile/board')
-        require(isinstance(caps.get('firmware'),str) and len(caps['firmware'])<=64,'Invalid firmware identifier')
-        require(all(type(caps.get(k)) is int and caps[k]==v for k,v in [('max_request_bytes',127),('max_response_bytes',1024),('max_page_rows',8)]),'Unsupported protocol bounds')
-        require(isinstance(caps.get('capabilities'),dict) and all(caps['capabilities'].get(k) is True for k in REQUIRED),'Incomplete management capabilities')
-        if self.boot is not None:
-            require(self.boot==caps['boot'],'Boot changed; disconnect and reconnect explicitly')
-        self.boot=caps['boot']; self.caps=caps
-
+class SnapshotReads:
+    """Shared STATE/LIST validation; subclasses supply the request boundary."""
     def read_state(self):
         records=self.call('STATE'); begin,end=records[0],records[-1]
         require(begin.get('consistency')=='per_module','Unsupported STATE consistency')
@@ -129,6 +100,38 @@ class Adapter:
         # Compatibility fields for the existing log/alias/search view; no address normalization.
         return [dict(r,row=i,type_code=r['type'],type=r['type_label'],mac=r['mac_hex'],
                      state=r['presence'],address_valid=True) for i,r in enumerate(rows)]
+
+
+class Adapter(SnapshotReads):
+    def __init__(self,transport):
+        self.transport=transport; self.rid=0; self.boot=None; self.caps=None
+        self.ready=False; self.records=[]; self.state=None; self.last_read=None
+        self.outcome=None
+
+    def call(self,op,*args):
+        self.rid+=1
+        if self.rid>4294967295: raise ProtocolError('Request id exhausted; reconnect explicitly')
+        cmd=(f'SQM1 {self.rid} CAPS' if op=='CAPS' else
+             f'SQM1 {self.rid} {self.boot} {op}'+(' '+' '.join(str(a) for a in args) if args else ''))
+        validate_command(cmd,PROFILE)
+        decoder=Decoder(self.rid,None if op=='CAPS' else self.boot,op)
+        try:
+            text=self.transport.request(cmd)
+            decoder.feed(text.encode('utf-8'))
+            return decoder.finish()
+        except Exception:
+            self.ready=False
+            raise
+
+    def negotiate(self):
+        caps=self.call('CAPS')[0]
+        require(caps.get('build')==PROFILE and caps.get('board')=='cyd-next','Unreviewed firmware profile/board')
+        require(isinstance(caps.get('firmware'),str) and len(caps['firmware'])<=64,'Invalid firmware identifier')
+        require(all(type(caps.get(k)) is int and caps[k]==v for k,v in [('max_request_bytes',127),('max_response_bytes',1024),('max_page_rows',8)]),'Unsupported protocol bounds')
+        require(isinstance(caps.get('capabilities'),dict) and all(caps['capabilities'].get(k) is True for k in REQUIRED),'Incomplete management capabilities')
+        if self.boot is not None:
+            require(self.boot==caps['boot'],'Boot changed; disconnect and reconnect explicitly')
+        self.boot=caps['boot']; self.caps=caps
 
     def get(self,id):
         r=self.call('GET',id)[0]

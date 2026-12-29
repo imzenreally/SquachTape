@@ -284,6 +284,9 @@ header .section-nav :is(a,button):is([aria-pressed=true],:hover),.stationNav [ar
 #trustAudit{margin-top:12px}
 .liveAxis{display:flex;justify-content:space-between;color:var(--cyan);margin:-6px 0 10px;font-size:14px}
 @media(max-width:500px){.stationNav{grid-template-columns:repeat(2,minmax(0,1fr))}}
-
-
+.board-read{white-space:pre-line;overflow-wrap:anywhere;color:var(--cyan)}
+#lastVendor{overflow-wrap:anywhere;border-left:3px solid currentColor;padding-left:.7em}
+#deviceBoard{padding:10px;border:1px solid var(--line)}
+#recordBoard:not(:empty){padding:8px 10px;border-left:3px solid var(--cyan);background:var(--surface);line-height:1.55}
+#subject,.record .kind,#ticker,#rack span,#favorites button,#trustRows .check-label span{overflow-wrap:anywhere;white-space:normal;min-width:0}
 

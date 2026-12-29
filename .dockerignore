@@ -26,6 +26,8 @@
 !squachwatch/serial_worker.py
 !squachwatch/sqm.py
 !squachwatch/sqm_wire.py
+!squachwatch/office_read.py
+!squachwatch/office_r2.py
 !squachwatch/transport.py
 !squachwatch/workspace.py
 !squachwatch/upstream_info.json

@@ -1,0 +1,12 @@
+!boards/*.json
+!partitions_*.csv
+.pio/
+.cache/
+.vscode/
+compile_commands.json
+*.bin
+*.elf
+*.map
+*.log
+*.pin
+.env*

@@ -4,7 +4,7 @@ This is an **unofficial** computer-side SquachWatch USB management application. 
 
 ## Source and license
 
-**2026-12-30 UTC · SquachTape 2.9 modifications.** The SquachTape project added host-side history, monitoring, recording reports, analytics, an in-memory live read chart, equipment links and local trust annotations, and adapted the dashboard, packaging and documentation. Public source: https://github.com/imzenreally/SquachTape . This kit does not distribute firmware or a container image. Original artwork, license notices and upstream inputs remain attributed below.
+**2026-12-30 UTC · SquachTape 2.9 modifications.** The SquachTape project added host-side history, monitoring, recording reports, analytics, an in-memory live read chart, equipment links and local trust annotations, and adapted the dashboard, packaging and documentation. Public source: https://github.com/imzenreally/SquachTape . The companion ZIP excludes firmware and container images. The repository also contains the unofficial R4 firmware source. On 2026-12-31 UTC SquachTape published changes to the USB protocol, snapshot handling, model synchronization, settings and list handling, diagnostic routing and build configuration, along with the matching host reader and dashboard. See the firmware README for modification details. Original artwork, license notices and upstream inputs remain attributed below.
 
 Upstream: **SquachWatch-CYD**, by skizzophrenic and its contributors, https://github.com/skizzophrenic/SquachWatch-CYD .
 

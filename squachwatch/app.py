@@ -1,12 +1,14 @@
 """Loopback HTTP API and computer-only state. Python standard library only."""
 from . import analytics
 from .recordings import ID, Recordings
+from collections import Counter
 import csv
 import copy
 import io
 import ipaddress
 import json
 import os
+import re
 import sqlite3
 from .collection import ClockRegression, DAYS, Store
 from pathlib import Path
@@ -20,7 +22,7 @@ from .sqm import Adapter
 from .workspace import Workspace
 from .trust import Trust
 from .live_hour import LiveHour
-from .sqm_wire import PROFILE, ProtocolError
+from .sqm_wire import PROFILE, COMPACT_BUILDS, FROZEN_PROFILES, ProtocolError
 from .classifier_info import confidence_for, info_for
 
 CAPABILITIES = {
@@ -61,7 +63,19 @@ def _refusal(result):
 
 
 class Manager:
-    def __init__(self, state_dir, transport_factory=None, management_profile=None, retention_days=DAYS, **history_options):
+    def __init__(self, state_dir, transport_factory=None, management_profile=None, retention_days=DAYS,
+                 *, office_station=None, **history_options):
+        if office_station is not None:
+            if management_profile is not None:
+                raise ValueError('Office reads and management are mutually exclusive')
+            if type(office_station) is not str or not re.fullmatch('[0-9A-F]{32}', office_station):
+                raise ValueError('Expected uppercase 32-digit hexadecimal station')
+        self._office_station = office_station
+        self._vendor_cache = {}
+        self._usb_health = {}
+        self._office_reader = None
+        self._office = None
+        self._office_pending = False
         if management_profile not in (None, PROFILE):
             raise ValueError('Unsupported management profile')
         self.management_profile = management_profile
@@ -208,7 +222,9 @@ class Manager:
 
     def trust_view(self, data=None):
         with self.lock:
-            return self.trust.access(self.history, self._current_pairs(), data)
+            view = self.trust.access(self.history, self._current_pairs(), data)
+            view['board'], _ = self._board_view()
+            return view
 
     def item_change(self, data, delete=False):
         with self.lock:
@@ -277,13 +293,23 @@ class Manager:
         try:
             self.recordings.finish(status, reason)
         except OSError:
+            self._clear_board()
             self.collect_status = 'error'
             self.collect_error = 'Report checkpoint failed. Collection stopped.'
 
     def _event(self, kind, detail, records=None, now=None, *, reason=None):
+        # A normal stop ends sampling, not the accepted frozen LOG. Never
+        # promote a pending read or retain separately sampled legacy rows.
+        if kind == 'disconnect' or (kind == 'stop' and not (
+                reason in (None, 'completed') and not self.busy and not self._office_pending
+                and getattr(self.transport, 'profile', None) in FROZEN_PROFILES
+                and self._office is not None and self._office_live())):
+            self._clear_board()
         if reason != 'completed' and self._expire_recording():
             return False
         ok = self._history_event(kind, detail, records, now)
+        if ok is False:
+            self._clear_board()
         if not self.recordings.active:
             return ok
         if not ok:
@@ -302,6 +328,7 @@ class Manager:
             try:
                 self.recordings.checkpoint(kind, records)
             except OSError:
+                self._clear_board()
                 self.running = False
                 self._cancel_timer()
                 self._finish_recording('interrupted', 'storage')
@@ -418,20 +445,96 @@ class Manager:
         if not result['complete']:
             raise ValueError('Snapshot LOG is incomplete or locked; refusing to present it as a complete read')
         with self.lock:
+            self._clear_board()
             self.records = result['records']
             self.result = result
             self.identity = parse_who(who or '')
             self.source = 'snapshot'
             self.last_received = None  # A file import has no known capture timestamp.
 
+    def _clear_board(self, *, refreshing=False):
+        if not refreshing or not self._office_live():
+            self._vendor_cache.clear()
+        self._office = None
+        self._office_pending = False
+
+    def _age(self):
+        now = time.time()
+        if (self.last_received is None or now < self.last_received or
+                (self.last_event is not None and now < self.last_event)):
+            return None
+        return now - self.last_received
+
+    def _office_live(self):
+        age = self._age()
+        return (self.source == 'usb' and not self.shutting_down and not self.locked
+                and not self.error and self.transport and self.transport.connected
+                and age is not None and age <= 60)
+
+    def _board_view(self):
+        if self.busy and self._office_pending:
+            return dict(available=False, verified=False, writes=False), {}
+        if self._office is not None and self._office[0] is self.records and self._office_live():
+            _, board, extras = self._office
+            return copy.deepcopy(board), extras
+        if self._office is not None:
+            self._clear_board()
+        return dict(available=False, verified=False, writes=False), {}
+
+    def _remember_vendors(self, board, extras):
+        # Reader pins station, session and boot across verified exchanges.
+        # Never carry a label through a missing/ambiguous stock key, or
+        # substitute one for a currently matched row (even a blank vendor).
+        counts = Counter((r['type'], r['mac'].lower()) for r in self.records)
+        keep = {}
+        for r in self.records:
+            key = r['type'], r['mac']
+            if counts[r['type'], r['mac'].lower()] != 1:
+                continue
+            if key in extras:
+                vendor = extras[key].get('vendor', '')
+                if board['vendor_available'] and vendor.strip():
+                    keep[key] = (self.last_received, vendor, self._office_reader)
+            elif board.get('partial') is True and key in self._vendor_cache:
+                stamp, vendor, reader = self._vendor_cache[key]
+                if reader is self._office_reader and 0 <= time.time() - stamp <= 60:
+                    keep[key] = (stamp, vendor, reader)
+        self._vendor_cache = keep
+
+    def _last_known(self, board, extras):
+        if board.get('build') in COMPACT_BUILDS.values():
+            self._vendor_cache.clear()
+            return []
+        if not board['verified'] or board.get('partial') is not True or self.busy:
+            return []
+        now = time.time()
+        history = []
+        for r in self.records:
+            key = r['type'], r['mac']
+            if key not in self._vendor_cache or key in extras:
+                continue
+            stamp, vendor, reader = self._vendor_cache[key]
+            if reader is not self._office_reader or not 0 <= now - stamp <= 60:
+                del self._vendor_cache[key]
+            else:
+                history.append(dict(row=r['row'], vendor=vendor, received=stamp))
+        return history
+
+    def _row_view(self, record, extras):
+        row = dict(record, alias=self.aliases.get(record['mac'], ''),
+                   local=self.workspace.local(record['mac']))
+        extra = extras.get((record['type'], record['mac']))
+        if extra:
+            row.update(extra)
+        row['confidence_info'] = confidence_for(
+            dict(confidence=row['board_confidence']) if 'board_confidence' in row else row)
+        row['type_info'] = info_for(row)
+        return row
+
     def view(self):
         with self.lock:
             connected = self.transport is not None and self.transport.connected
-            now = time.time()
-            age = now - self.last_received if self.last_received is not None else None
-            if ((age is not None and age < 0) or
-                    (self.last_event is not None and now < self.last_event)):
-                age = None  # Never grant freshness (including management) on negative age.
+            age = self._age()
             status = 'disconnected'
             if self.busy and self.source == 'none':
                 status = 'connecting'
@@ -456,7 +559,16 @@ class Manager:
                                   board_capabilities=copy.deepcopy(self.adapter.caps) if self.adapter else None,
                                   outcome=copy.deepcopy(self.management_outcome),
                                   consistency='LIST page-consistent only; inter-page mutation can skip records. STATE per-module; snooze expiry best-effort. Counts are records, not unique devices or owners.')
-            return dict(status=status, connected=bool(connected), busy=self.busy,
+            board, extras = self._board_view()
+            if board['verified']:
+                capabilities.update(ignored_state=board['ignore_count'] is not None, watched_state=True, alert_settings=True,
+                                    reason='Verified office board, read-only. Local labels never suppress alerts.')
+            elif self._office_station:
+                capabilities['reason'] = 'Office board details unavailable. Board writes are disabled.'
+            return dict(board=board, status=status, connected=bool(connected), busy=self.busy,
+                        board_refreshing=self.busy and self._office_pending,
+                        last_known=self._last_known(board, extras),
+                        usb_health=dict(self._usb_health) if connected and not self.shutting_down else {},
                         configured=self.factory is not None, source=self.source,
                         identity=self.identity, last_received=self.last_received,
                         age_seconds=age, stale_after_seconds=60,
@@ -467,8 +579,7 @@ class Manager:
                         alias_scope='Computer-only label for the exact received address; not a stable board device identity; does not suppress alerts.',
                         saved_filters=copy.deepcopy(self.workspace.data['filters']),
                         workspace_scope='Dashboard-host local; exact received addresses only, which may rotate. Hiding never suppresses board alerts.',
-                        records=[dict(r, alias=self.aliases.get(r['mac'], ''), local=self.workspace.local(r['mac']), confidence_info=confidence_for(r),
-                                      type_info=info_for(r)) for r in self.records])
+                        records=[self._row_view(r, extras) for r in self.records])
 
     def _read_cancelled(self, recording):
         with self.lock:
@@ -523,6 +634,127 @@ class Manager:
             self.source = 'usb'
             self.error = None
             self.locked = False
+
+            if not (self._office_pending and who['board'] == 'cyd-next' and self._office_live()):
+                return
+        self._enrich(records, recording)
+
+    def _enrich(self, records, recording):
+        # The accepted stock transaction stands alone. Never hold the manager
+        # lock across I/O or hand mutable history rows to the optional reader.
+        snapshot = None
+        profile = getattr(self.transport, 'profile', None)
+        compact = profile in COMPACT_BUILDS
+        refused_locked = False
+        try:
+            if self._office_reader is None:
+                if compact:
+                    from .office_r2 import Reader
+                else:
+                    from .office_read import Reader
+                self._office_reader = Reader(self.transport, self._office_station)
+            board, extras = self._office_reader.read(copy.deepcopy(records))
+            refused_locked = compact and board.get('locked') is True
+            if not refused_locked and board.get('build') == COMPACT_BUILDS.get(profile, 'office-r1'):
+                snapshot = self._public_board(board, extras)
+        except Exception:
+            pass  # A private reader failure is not a stock LOG failure.
+        try:
+            health = getattr(self._office_reader, 'health', None)
+            keys = ('attempts', 'verified', 'partial', 'failed', 'pages_ok',
+                    'pages_failed', 'retries', 'recovered', 'last_ms')
+            if compact:
+                from .office_r2 import REASONS, STAGES
+                keys += ('crc_events','request_ms') + tuple('diag_'+x for x in sorted(REASONS))
+            counters = {k: health[k] for k in keys if type(health) is dict
+                        and type(health.get(k)) is int and health[k] >= 0}
+            if compact and type(health) is dict:
+                for key, allowed in [('reason', REASONS), ('stage', STAGES)]:
+                    if type(health.get(key)) is str and health[key] in allowed:
+                        counters[key] = health[key]
+        except Exception:
+            counters = {}
+        with self.lock:
+            if not self.shutting_down:
+                if compact:
+                    counters['unit'] = 'rows'
+                    self._vendor_cache.clear()
+                    if refused_locked and self.records is records:
+                        self.locked = True
+                        self.error = 'Board locked: unlock on the device, then refresh.'
+                        self._office = None
+                self._usb_health = counters
+            if (self._office_pending and self.records is records and self._office_live()
+                    and not self._read_cancelled(recording)):
+                if snapshot is not None and not compact:
+                    self._remember_vendors(*snapshot)
+                self._office = (records, *snapshot) if snapshot is not None else None
+
+    @staticmethod
+    def _public_board(board, extras):
+        if (board['available'] is not True or board['verified'] is not True
+                or board['station_verified'] is not True or board['writes'] is not False
+                or board['build'] not in ('office-r1', *COMPACT_BUILDS.values())):
+            return
+        compact = board['build'] in COMPACT_BUILDS.values()
+        unknown = compact and board['ignore_count'] is None and board['snooze_count'] is None
+        if compact and (board['matched_count'] != len(extras) or len(extras) > 64
+                        or (unknown and board.get('partial') is not True)):
+            return
+        # Project public fields only, never wire IDs or diagnostics.
+        summary = {key: board[key] for key in (
+            'available', 'verified', 'writes', 'build', 'station_verified',
+            'ignore_count', 'watch_active', 'matched_count', 'vendor_available')}
+        summary['settings'] = {k: board['settings'][k] for k in ('alert_filter', 'autoquiet')}
+        if (type(summary['matched_count']) is not int
+                or (not unknown and type(summary['ignore_count']) is not int)
+                or any(type(summary[k]) is not bool for k in ('watch_active', 'vendor_available'))
+                or any(type(v) is not int for v in summary['settings'].values())):
+            return
+        for key in ('ignore_capacity', 'snooze_count'):
+            if key in board:
+                if key == 'snooze_count' and unknown:
+                    summary[key] = None
+                    continue
+                if type(board[key]) is not int or board[key] < 0:
+                    return
+                summary[key] = board[key]
+        if 'watch_radio' in board:
+            if board['watch_radio'] not in (None, 'ble', 'wifi', 'BLE', 'WiFi', 'WIFI'):
+                return
+            summary['watch_radio'] = board['watch_radio']
+        if type(board.get('partial')) is bool:
+            summary['partial'] = board['partial']
+        # Report firmware capability flags as observations only. They are
+        # never consulted by the management authorization path.
+        fields = dict(vendor=str, board_confidence=int, board_ignored=bool, board_watched=bool,
+                      board_snoozed=bool, board_watchable=bool, board_writable=bool,
+                      board_type_code=int, board_snooze_remaining_ms=int, board_snooze_always=bool)
+        if compact:
+            fields.update(board_channel=int, board_first_seen_raw=int, board_restored=bool)
+            if (not unknown and not (0 <= summary['ignore_count'] <= 64 and summary['snooze_count'] <= 32)
+                    or summary['settings']['alert_filter'] not in (0, 1, 2)
+                    or summary['settings']['autoquiet'] not in (0, 5, 10)):
+                return
+        labels = {}
+        for pair, values in extras.items():
+            if compact and (not 0 <= values['board_channel'] <= 255
+                            or not 0 <= values['board_first_seen_raw'] <= 4294967295
+                            or type(values['board_restored']) is not bool
+                            or unknown and ('board_ignored' in values or 'board_snoozed' in values)):
+                return
+            if any(type(values[k]) is not typ for k, typ in fields.items() if k in values):
+                return
+            vendor = values.get('vendor', '')
+            if (not vendor.isprintable() or re.search(
+                    r'(?:[0-9a-f]{16}|(?:d:[0-9]+:|i:|w:(?:ble|wifi):)[0-9a-f]{12})', vendor, re.I)):
+                return
+            if (not 0 <= values.get('board_confidence', 0) <= 2
+                    or not 0 <= values.get('board_type_code', 0) <= 20
+                    or not 0 <= values.get('board_snooze_remaining_ms', 0) <= 14400000):
+                return
+            labels[pair] = {k: values[k] for k in fields if k in values}
+        return summary, labels
 
     def _publish_management(self):
         with self.lock:
@@ -581,7 +813,12 @@ class Manager:
                     raise RuntimeError('Not connected; connect explicitly first')
             elif action != 'disconnect':
                 raise ValueError('Unsupported action')
+            self._clear_board(refreshing=action == 'refresh')
+            if action != 'refresh':
+                self._office_reader = None
+                self._usb_health = {}
             if action in ('connect', 'refresh') and not self.management_profile:
+                self._office_pending = self._office_station is not None
                 self.last_attempt = time.monotonic()
             self.busy = True
             if self.running:
@@ -594,6 +831,7 @@ class Manager:
             except RuntimeError:
                 self.busy = False
                 self.job = None
+                self._clear_board()
                 if self.running:
                     self._schedule_failed()
                 raise RuntimeError('Could not start worker') from None
@@ -612,6 +850,8 @@ class Manager:
                     if self.transport:
                         self.transport.close()
                     self.transport = self.factory()
+                    if getattr(self.transport, 'profile', None) in COMPACT_BUILDS and not self._office_station:
+                        raise ValueError('Compact reader requires an explicit station pin')
                     self.transport.connect()
                     if self.management_profile:
                         self.adapter = Adapter(self.transport)
@@ -634,6 +874,9 @@ class Manager:
         finally:
             with self.lock:
                 self.busy = False
+                self._office_pending = False
+                if self._office is None:
+                    self._vendor_cache.clear()
                 handoff = self.monitor_job
                 self.monitor_job = False
                 if self.running:
@@ -705,6 +948,8 @@ class Manager:
     def shutdown(self):
         with self.lock:
             self.shutting_down = True
+            self._clear_board()
+            self._usb_health = {}
             self.collect_stop()
             job = self.job
         if job and job.is_alive():
