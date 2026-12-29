@@ -2,15 +2,17 @@
 
 A local flight recorder for SquachWatch. View live USB reads, review saved sessions and annotate familiar signals without a cloud account or custom firmware. This unofficial companion counts observations, not people or physical devices.
 
-![SquachTape log and observation inspector](docs/command-center.png)
+![SquachTape 2.9 SCAN home screen with signal meters and the last hour of reads](docs/scan-2.9.png)
 
-<details><summary>Preview the Trust Center</summary>
+*Offline previews use synthetic observations, addresses and simulated read activity.*
+
+<details><summary>Preview the observation log and Trust Center</summary>
+
+![SquachTape log and observation inspector](docs/command-center.png)
 
 ![Trust Center with a demo beacon and local decisions](docs/trust.png)
 
 </details>
-
-*Both previews use offline synthetic observations and addresses.*
 
 ### Docker quick start
 
