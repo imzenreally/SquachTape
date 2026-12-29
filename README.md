@@ -4,6 +4,10 @@ A local flight recorder for SquachWatch. Browse the observation log, pin rows, a
 
 This unofficial companion reads the board over USB. Its dashboard, SQLite history and watchlists run on your computer. No cloud account or custom firmware is required for stock WHO/LOG reads.
 
+![SquachTape Command Center showing six sample observations, signal meters and the inspector for a pinned beacon](docs/command-center.png)
+
+*Offline preview with synthetic observations and addresses.*
+
 ### Docker quick start
 
 ```sh
