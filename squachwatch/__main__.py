@@ -1,6 +1,7 @@
 import argparse
 import json
 from pathlib import Path
+from .collection import add_history_options, history_options
 from .app import Manager, make_server
 from .transport import PersistentTransport
 from .sqm_wire import PROFILE
@@ -18,7 +19,9 @@ def main():
     connection.add_argument('--snapshot', type=Path, help='Stock LOG text or capture JSON; explicitly offline')
     parser.add_argument('--retention-days', type=int, default=30, help='History and event retention in days (1..365; default 30)')
     parser.add_argument('--management-profile', choices=[PROFILE], help='Explicit reviewed candidate-profile opt-in. Requires separately approved firmware; NEVER use against stock for testing.')
+    add_history_options(parser)
     args = parser.parse_args()
+    limits = history_options(parser, args)
     if not 1 <= args.retention_days <= 365:
         parser.error('retention-days must be between 1 and 365')
     if not 0 <= args.port <= 65535:
@@ -29,7 +32,7 @@ def main():
         PersistentTransport(host=args.ssh_host, port=args.serial_port, local=args.local_serial, profile=args.management_profile)
         factory = lambda: PersistentTransport(host=args.ssh_host, port=args.serial_port, local=args.local_serial, profile=args.management_profile)
     app = Manager(args.state_dir, factory, management_profile=args.management_profile,
-                  retention_days=args.retention_days)
+                  retention_days=args.retention_days, **limits)
     if args.snapshot:
         if args.snapshot.stat().st_size > 2_000_000:
             parser.error('snapshot exceeds 2 MB')

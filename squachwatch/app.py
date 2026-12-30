@@ -1,4 +1,6 @@
 """Loopback HTTP API and computer-only state. Python standard library only."""
+from . import analytics
+from .recordings import ID, Recordings
 import csv
 import copy
 import io
@@ -6,7 +8,7 @@ import ipaddress
 import json
 import os
 import sqlite3
-from .collection import DAYS, Store
+from .collection import ClockRegression, DAYS, Store
 from pathlib import Path
 import tempfile
 import threading
@@ -16,6 +18,8 @@ from socketserver import TCPServer
 from .parser import parse_log, parse_who
 from .sqm import Adapter
 from .workspace import Workspace
+from .trust import Trust
+from .live_hour import LiveHour
 from .sqm_wire import PROFILE, ProtocolError
 from .classifier_info import confidence_for, info_for
 
@@ -27,15 +31,44 @@ CAPABILITIES = {
 }
 
 
+MONITOR_INTERVAL = 30
+MONITOR_LEASE = 45
+CLOCK_ERROR = 'Host clock precedes retained history. Read withheld until time catches up.'
+
+
+def _refusal(result):
+    # Never surface debug lines, partial row contents or unbounded parser input.
+    known = ('Unterminated LOG row; response may be truncated',
+             'Malformed or duplicate LOG row', 'Multiple LOG declarations received')
+    codes = {'log_unterminated_row': 'Unterminated LOG row', 'log_bad_row': 'Malformed LOG row',
+             'log_duplicate_row': 'Duplicate LOG row', 'log_row_sequence': 'Invalid row order',
+             'log_bad_count': 'Invalid LOG count', 'log_multiple_counts': 'Multiple LOG declarations',
+             'log_duplicate_header': 'Duplicate header', 'log_header_order': 'Unexpected header order',
+             'log_missing_header': 'Missing header', 'log_missing_count': 'Missing LOG declaration',
+             'log_count_mismatch': 'LOG row count mismatch'}
+    reason = next((codes[w] for w in result['warnings'] if w in codes), None)
+    if not reason:
+        reason = next((w for w in known if w in result['warnings']), None)
+    if not reason:
+        count = result['declared_rows']
+        if count is None:
+            reason = 'Missing LOG declaration'
+        elif len(result['records']) != count:
+            reason = 'LOG row count mismatch'
+        else:
+            reason = 'Missing header or noncontiguous LOG indices'
+    return 'LOG incomplete or refused. ' + reason + '. Previous good records retained.'
+
+
 class Manager:
-    def __init__(self, state_dir, transport_factory=None, management_profile=None, retention_days=DAYS):
+    def __init__(self, state_dir, transport_factory=None, management_profile=None, retention_days=DAYS, **history_options):
         if management_profile not in (None, PROFILE):
             raise ValueError('Unsupported management profile')
         self.management_profile = management_profile
         self.adapter = None
         self.management_outcome = None
         self.state_dir = Path(state_dir).expanduser()
-        self.history = Store(self.state_dir, retention_days=retention_days)
+        self.history = Store(self.state_dir, retention_days=retention_days, **history_options)
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory = os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -52,6 +85,10 @@ class Manager:
                 raise ValueError('Invalid local aliases file; preserve and repair it manually')
             self.aliases = data
         self.workspace = Workspace(self.state_dir)
+        self.trust = Trust(self.state_dir)
+        self.live_hour = LiveHour()
+        self.recordings = Recordings(self.history)
+        self.deadline_timer = None
 
         self.running = False
         self.interval = 60
@@ -59,10 +96,14 @@ class Manager:
         self.collect_error = None
         self.collect_status = 'off'
         self.collect_last = None
+        self.last_event = None
         self.factory = transport_factory
         self.transport = None
         self.lock = threading.RLock()
         self.job = None
+        self.monitor_job = False
+        self.monitor_until = None
+        self.last_attempt = None
         self.busy = False
         self.shutting_down = False
         self.records = []
@@ -73,8 +114,35 @@ class Manager:
         self.locked = False
         self.result = dict(declared_rows=None, complete=False, warnings=[])
 
+    def monitor(self):
+        with self.lock:
+            now = time.monotonic()
+            if (self.shutting_down or self.management_profile or self.locked
+                    or self.source not in ('none', 'usb') or not self.transport
+                    or not self.transport.connected):
+                status = 'unavailable'
+            elif self.running or self.recordings.active:
+                status = 'collecting'
+            else:
+                # A heartbeat may extend an in-flight lease, never resurrect
+                # expired or superseded work after a collector has stopped.
+                if not self.monitor_job or (self.monitor_until is not None and now < self.monitor_until):
+                    self.monitor_until = now + MONITOR_LEASE
+                status = 'busy' if self.busy else 'monitoring'
+                due = self.last_attempt is None or now - self.last_attempt >= MONITOR_INTERVAL
+                old = self.last_received is None or time.time() - self.last_received >= MONITOR_INTERVAL
+                if not self.busy and due and old:
+                    try:
+                        self.monitor_job = True
+                        self.start('refresh')
+                    except RuntimeError:
+                        self.monitor_job = False
+                        status = 'unavailable'
+            return dict(status=status, interval_seconds=MONITOR_INTERVAL)
+
     def _can_start(self):
-        return bool(not (self.running or self.management_profile or self.busy or self.shutting_down)
+        return bool(not (self.running or self.management_profile or self.shutting_down
+                         or (self.busy and not self.monitor_job))
                     and self.source != 'snapshot' and self.transport and self.transport.connected)
 
     def collection_view(self):
@@ -83,6 +151,9 @@ class Manager:
             view = self.history.view(now)
             view['types'] = sorted(set(view['types']) | {r['type'] for r in self.records})
             status = self.collect_status
+            if view['clock_behind'] or (self.last_received is not None and now < self.last_received):
+                return dict(view, running=self.running, can_start=False, interval_seconds=self.interval,
+                            status='error', error=CLOCK_ERROR)
             if self.running:
                 if not self.transport.connected:
                     status = 'disconnected'
@@ -91,27 +162,179 @@ class Manager:
             return dict(view, running=self.running, can_start=self._can_start(),
                         interval_seconds=self.interval, status=status, error=self.collect_error)
 
+    def health_view(self):
+        with self.lock:
+            now = time.time()
+            view = self.history.health(now)
+            reasons = []
+            if self.source == 'snapshot':
+                status = 'snapshot'
+                reasons.append('Offline snapshot; no collection.')
+            elif view['clock_behind'] or (self.last_received is not None and now < self.last_received):
+                status = 'error'
+                reasons.append(CLOCK_ERROR)
+            elif self.collect_status == 'error':
+                status = 'error'
+                reasons.append(self.collect_error or 'Collector stopped unexpectedly.')
+            elif self.collect_status == 'disconnected' or (self.running and not self.transport.connected):
+                status = 'disconnected'
+                reasons.append('Stock transport disconnected.')
+            elif not self.running:
+                status = 'off'
+                reasons.append('Collection is off.')
+            else:
+                if self.collect_error:
+                    reasons.append(self.collect_error)
+                if view['accepted'] < view['attempts']:
+                    reasons.append('Some reads were not accepted in the last 24 hours.')
+                if self.collect_last is None:
+                    status = 'stale'
+                    reasons.append('No accepted read since collection started.')
+                elif now - self.collect_last > 60:
+                    status = 'stale'
+                    reasons.append('Last accepted read is more than 60 seconds old.')
+                elif now < self.collect_last:
+                    status = 'error'
+                    reasons.append('Host clock precedes the last accepted read.')
+                else:
+                    status = 'degraded' if reasons else 'ok'
+            for name in ('raw','session'):
+                if view[name + '_count'] >= view[name + '_limit']:
+                    reasons.append(name.capitalize() + ' history at capacity; oldest entries rotate.')
+            return dict(view, status=status, reasons=reasons)
+
+    def _current_pairs(self):
+        return {(r['type'], r['mac']) for r in self.records} if self.source in ('usb','snapshot') else set()
+
+    def trust_view(self, data=None):
+        with self.lock:
+            return self.trust.access(self.history, self._current_pairs(), data)
+
     def item_change(self, data, delete=False):
         with self.lock:
-            current = {(r['type'], r['mac']) for r in self.records} if self.source in ('usb','snapshot') else set()
-            self.history.item_change(time.time(), data, delete, current)
+            now = time.time()
+            linked = self.trust.guard_item(data, delete)
+            if linked is not None:
+                with self.history.open(now, readonly=True) as db:
+                    row = db.execute('SELECT type,mac FROM items WHERE id=?', (linked,)).fetchone()
+                if row is None or tuple(row) != (data.get('type'), data.get('mac')):
+                    raise RuntimeError('Unlink trust entries before changing inventory targets')
+            self.history.item_change(now, data, delete, self._current_pairs())
 
     def _cancel_timer(self):
         if self.timer:
             self.timer.cancel()
             self.timer = None
 
-    def _event(self, kind, detail, records=None, now=None):
+    def recording_start(self, data):
+        with self.lock:
+            if not self._can_start():
+                raise RuntimeError('Requires idle, connected stock session and stopped collector')
+            self.recordings.begin(data)
+            try:
+                self.collect_start(data['interval_seconds'])
+            except Exception:
+                if self.recordings.active:
+                    self._finish_recording('interrupted', 'schedule')
+                raise
+
+    def recording_stop(self, data):
+        with self.lock:
+            if set(data) != {'id'} or not isinstance(data['id'], str) or not ID.fullmatch(data['id']):
+                raise ValueError('Recording id required')
+            if not self.recordings.active or self.recordings.active['id'] != data['id']:
+                raise RuntimeError('Recording is no longer active')
+            self.collect_stop()
+            if self.collect_status == 'error':
+                raise OSError('Recording could not be stopped cleanly')
+
+    def _arm_deadline(self):
+        delay = self.recordings.deadline - time.monotonic()
+        def expire():
+            with self.lock:
+                if timer is self.deadline_timer and not self._expire_recording():
+                    self._arm_deadline()  # Early wakeup; never shorten a run.
+        timer = threading.Timer(max(0, delay), expire)
+        timer.daemon = True
+        self.deadline_timer = timer
+        try:
+            timer.start()
+        except RuntimeError:
+            self._schedule_failed()
+            raise RuntimeError('Could not schedule recording deadline') from None
+
+    def _expire_recording(self):
+        deadline = self.recordings.deadline
+        if deadline is None or time.monotonic() < deadline:
+            return False
+        self._event('stop', 'Recording duration reached', reason='completed')
+        return True
+
+    def _finish_recording(self, status, reason=None):
+        if self.deadline_timer:
+            self.deadline_timer.cancel()
+            self.deadline_timer = None
+        try:
+            self.recordings.finish(status, reason)
+        except OSError:
+            self.collect_status = 'error'
+            self.collect_error = 'Report checkpoint failed. Collection stopped.'
+
+    def _event(self, kind, detail, records=None, now=None, *, reason=None):
+        if reason != 'completed' and self._expire_recording():
+            return False
+        ok = self._history_event(kind, detail, records, now)
+        if not self.recordings.active:
+            return ok
+        if not ok:
+            self.running = False
+            self._cancel_timer()
+            reason = 'clock' if self.collect_error == CLOCK_ERROR else 'storage'
+            self._finish_recording('interrupted', reason)
+        elif kind in ('stop', 'disconnect'):
+            if kind == 'disconnect':
+                reason = 'disconnect'
+            if reason == 'completed':
+                self._finish_recording('completed')
+            else:
+                self._finish_recording('interrupted' if reason else 'stopped', reason)
+        else:
+            try:
+                self.recordings.checkpoint(kind, records)
+            except OSError:
+                self.running = False
+                self._cancel_timer()
+                self._finish_recording('interrupted', 'storage')
+                self.collect_status = 'error'
+                self.collect_error = 'Report checkpoint failed. Collection stopped.'
+                return False
+        return ok
+
+    def _history_event(self, kind, detail, records=None, now=None):
         if not self.running:
             return
         try:
-            self.history.record(time.time() if now is None else now, kind, detail, records)
+            now = time.time() if now is None else now
+            if self.last_received is not None and now < self.last_received:
+                raise ClockRegression(CLOCK_ERROR)
+            self.history.record(now, kind, detail, records)
+        except ClockRegression:
+            # Do not invent an attempt timestamp. Existing timers can recover;
+            # never let a failed start, stop or disconnect arm another read.
+            if kind in ('start', 'stop', 'disconnect'):
+                self.running = False
+                self._cancel_timer()
+            self.collect_status = 'error'
+            self.collect_error = CLOCK_ERROR
+            self.error = CLOCK_ERROR
+            return False
         except (sqlite3.Error, OSError, ValueError, OverflowError):
             self.running = False
             self._cancel_timer()
             self.collect_status = 'error'
             self.collect_error = 'History could not be saved. Collection stopped.'
-            return
+            return False
+        self.last_event = now
         if kind == 'read':
             self.collect_last = now
             self.collect_status = 'running'
@@ -124,6 +347,7 @@ class Manager:
             self._cancel_timer()
             self.collect_status = 'off' if kind == 'stop' else 'disconnected'
             self.collect_error = None if kind == 'stop' else detail
+        return True
 
     def collect_start(self, interval):
         if type(interval) is not int or not 15 <= interval <= 3600:
@@ -138,6 +362,13 @@ class Manager:
             self._event('start', 'Stock collection every %d seconds' % interval)
             if not self.running:
                 raise OSError('History unavailable')
+            if self.recordings.deadline is not None:
+                self._arm_deadline()
+            if self.monitor_job:
+                # Let the outstanding command drain. Its worker hands off to a
+                # separate first collector read only if still running then.
+                self.monitor_until = None
+                return
             try:
                 self.start('refresh')
             except Exception:
@@ -146,11 +377,11 @@ class Manager:
 
     def collect_stop(self):
         with self.lock:
-            self._event('stop', 'Collection stopped')
+            self._event('stop', 'Collection stopped', reason='shutdown' if self.shutting_down else None)
 
     def _schedule_failed(self):
         detail = 'Could not schedule refresh; collection stopped.'
-        self._event('stop', detail)
+        self._event('stop', detail, reason='schedule')
         if self.collect_status == 'off':
             self.collect_status = 'error'
             self.collect_error = detail
@@ -169,7 +400,7 @@ class Manager:
 
     def _tick(self, timer, due):
         with self.lock:
-            if timer is not self.timer or not self.running:
+            if timer is not self.timer or not self.running or self._expire_recording():
                 return
             if not self.transport.connected:
                 self._event('disconnect', 'Transport lost; stopped without reconnect')
@@ -196,7 +427,11 @@ class Manager:
     def view(self):
         with self.lock:
             connected = self.transport is not None and self.transport.connected
-            age = time.time() - self.last_received if self.last_received is not None else None
+            now = time.time()
+            age = now - self.last_received if self.last_received is not None else None
+            if ((age is not None and age < 0) or
+                    (self.last_event is not None and now < self.last_event)):
+                age = None  # Never grant freshness (including management) on negative age.
             status = 'disconnected'
             if self.busy and self.source == 'none':
                 status = 'connecting'
@@ -235,29 +470,57 @@ class Manager:
                         records=[dict(r, alias=self.aliases.get(r['mac'], ''), local=self.workspace.local(r['mac']), confidence_info=confidence_for(r),
                                       type_info=info_for(r)) for r in self.records])
 
-    def _refresh(self):
+    def _read_cancelled(self, recording):
+        with self.lock:
+            if self.monitor_job:
+                return (self.monitor_until is None or time.monotonic() >= self.monitor_until
+                        or self.running or self.shutting_down or self.locked
+                        or self.source == 'snapshot' or not self.transport.connected)
+            return recording is not None and self._recording_ended(recording)
+
+    def _refresh(self, recording=None):
         if self.management_profile:
             self.adapter.refresh()
             self._publish_management()
             return
+        if self._read_cancelled(recording):
+            return
         who = parse_who(self.transport.request('WHO'))
         if who is None:
             raise RuntimeError('WHO not acknowledged; no fresh LOG accepted')
+        if self._read_cancelled(recording):
+            return
         result = parse_log(self.transport.request('LOG'))
         with self.lock:
-            self.locked = result['locked']
+            if self._read_cancelled(recording):
+                return
             if not result['complete']:
-                self.error = ('Board locked: unlock on the device, then refresh.' if self.locked
-                              else 'LOG incomplete or refused. Previous good records retained.')
-                self._event('locked' if self.locked else 'incomplete', self.error)
+                # A refusal describes this attempt; only an accepted read proves unlock.
+                self.live_hour.note(False)
+                self.locked = self.locked or result['locked']
+                self.error = ('Board locked: unlock on the device, then refresh.' if result['locked']
+                              else _refusal(result))
+                if not self.monitor_job:
+                    self._event('locked' if result['locked'] else 'incomplete', self.error)
                 # Do not attach a failed count to the retained previous snapshot.
                 return
-            self.records = result['records']
+            received = time.time()
+            records = result['records']
+            if self.running:
+                if not self._event('read', '%d LOG rows' % len(records), records, received):
+                    self.live_hour.note(False)
+                    return  # Never publish WHO, LOG or receipt time from a failed transaction.
+            elif ((self.last_received is not None and received < self.last_received)
+                  or self.history.clock_behind(received)):
+                self.error = CLOCK_ERROR
+                self.live_hour.note(False)
+                return
+            self.live_hour.note(True)
+            self.records = records
             self.identity = who  # Identity belongs to accepted records, never a refused refresh.
             self.result = result
-            self.last_received = time.time()
+            self.last_received = received
             self.source = 'usb'
-            self._event('read', '%d LOG rows' % len(self.records), self.records, self.last_received)
             self.error = None
             self.locked = False
 
@@ -318,12 +581,14 @@ class Manager:
                     raise RuntimeError('Not connected; connect explicitly first')
             elif action != 'disconnect':
                 raise ValueError('Unsupported action')
+            if action in ('connect', 'refresh') and not self.management_profile:
+                self.last_attempt = time.monotonic()
             self.busy = True
             if self.running:
                 self._cancel_timer()
                 if action != 'refresh':
                     self._event('disconnect', 'Session ended; collection stopped')
-            self.job = threading.Thread(target=self._run, args=(action,), daemon=True)
+            self.job = threading.Thread(target=self._run, args=(action, self.recordings.active), daemon=True)
             try:
                 self.job.start()
             except RuntimeError:
@@ -333,7 +598,11 @@ class Manager:
                     self._schedule_failed()
                 raise RuntimeError('Could not start worker') from None
 
-    def _run(self, action):
+    def _recording_ended(self, recording):
+        with self.lock:
+            return recording is not self.recordings.active or self._expire_recording()
+
+    def _run(self, action, recording=None):
         try:
             if action == 'disconnect':
                 if self.transport:
@@ -346,22 +615,37 @@ class Manager:
                     self.transport.connect()
                     if self.management_profile:
                         self.adapter = Adapter(self.transport)
-                self._refresh()
+                self._refresh(recording)
         except Exception as exc:
             with self.lock:
+                if self._read_cancelled(recording):
+                    return  # Late failures are no fresher than late LOG rows.
                 # Worker exceptions may contain private paths or payload fragments.
+                if not self.management_profile and action in ('connect', 'refresh'):
+                    self.live_hour.note(False)
                 self.error = (str(exc) if self.management_profile else
                               'Stock %s failed. Check worker, connection and permissions.' % action)
-                self.locked = isinstance(exc, ProtocolError) and exc.code == 'locked'
-                self._event('error', 'Read failed; no LOG accepted')
+                if isinstance(exc, ProtocolError) and exc.code == 'locked':
+                    self.locked = True
+                if not self.monitor_job:
+                    self._event('error', 'Read failed; no LOG accepted')
                 if self.adapter:
                     self.adapter.ready = False
         finally:
             with self.lock:
                 self.busy = False
+                handoff = self.monitor_job
+                self.monitor_job = False
                 if self.running:
                     if not self.transport.connected:
                         self._event('disconnect', 'Transport lost; stopped without reconnect')
+                    elif handoff:
+                        if not self._expire_recording():
+                            try:
+                                self.start('refresh')
+                            except RuntimeError:
+                                if self.running:
+                                    self._schedule_failed()
                     else:
                         self._schedule()
 
@@ -501,9 +785,49 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         app = self.server.manager
-        if self.path == '/api/collection':
+        if self.path.partition('?')[0] == '/api/analytics':
+            choices = {'/api/analytics?hours=' + str(h): h for h in (1, 6, 24, 168, 720)}
+            if self.path not in choices:
+                self.send(400, {'error': 'One hours value required: 1, 6, 24, 168 or 720'})
+                return
             try:
-                view = app.collection_view()
+                with app.lock:
+                    view = analytics.report(app.history, choices[self.path])
+            except (sqlite3.Error, OSError, ValueError, OverflowError):
+                self.send(500, {'error': 'Local history unavailable'})
+                return
+            self.send(200, view)
+        elif self.path == '/api/live-hour':
+            with app.lock:
+                view = app.live_hour.report()
+            self.send(200, view)
+        elif self.path == '/api/trust':
+            try:
+                view = app.trust_view()
+            except RuntimeError as exc:
+                self.send(409, {'error': str(exc)})
+            except (OSError, sqlite3.Error, ValueError):
+                self.send(500, {'error': 'Local trust or inventory unavailable'})
+            else:
+                self.send(200, view)
+        elif self.path == '/api/recordings':
+            with app.lock:
+                view = app.recordings.view()
+            self.send(200, view)
+        elif self.path.partition('?')[0] == '/api/recordings/export':
+            ident = self.path.partition('?id=')[2]
+            if not ID.fullmatch(ident) or self.path != '/api/recordings/export?id=' + ident:
+                self.send(400, {'error': 'One recording id required'})
+                return
+            with app.lock:
+                report = app.recordings.export(ident)
+            if report is None:
+                self.send(404, {'error': 'Unknown recording'})
+            else:
+                self.send(200, report, filename='recording-' + ident + '.json')
+        elif self.path in ('/api/collection', '/api/health'):
+            try:
+                view = app.health_view() if self.path == '/api/health' else app.collection_view()
             except (sqlite3.Error, OSError):
                 self.send(500, {'error': 'Local history unavailable'})
                 return
@@ -545,7 +869,7 @@ class Handler(BaseHTTPRequestHandler):
             if not raw_length.isascii() or not raw_length.isdecimal() or len(raw_length)>5:
                 raise ValueError('Invalid body length')
             length = int(raw_length)
-            if not 0 < length <= 8192:
+            if not 0 < length <= (65535 if self.path == '/api/trust' else 8192):
                 raise ValueError('Invalid body size')
             def unique(pairs):
                 obj = dict(pairs)
@@ -558,7 +882,31 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
             if not isinstance(data, dict):
                 raise ValueError('Expected JSON object')
-            if self.path in ('/api/collection/start', '/api/collection/stop', '/api/items', '/api/items/delete'):
+            if self.path == '/api/trust':
+                try:
+                    view = self.server.manager.trust_view(data)
+                except (OSError, sqlite3.Error):
+                    self.send(500, {'error': 'Local trust or inventory unavailable; reload before retrying'})
+                    return
+                self.send(200, view)
+            elif self.path == '/api/monitor':
+                if data:
+                    raise ValueError('Expected empty object')
+                self.send(200, self.server.manager.monitor())
+            elif self.path in ('/api/recordings/start', '/api/recordings/stop'):
+                app = self.server.manager
+                try:
+                    with app.lock:
+                        if self.path == '/api/recordings/start':
+                            app.recording_start(data)
+                        else:
+                            app.recording_stop(data)
+                        view = app.recordings.view()
+                except (OSError, sqlite3.Error):
+                    self.send(500, {'error': 'Recording persistence failed; check state before retrying'})
+                    return
+                self.send(200, view)
+            elif self.path in ('/api/collection/start', '/api/collection/stop', '/api/items', '/api/items/delete'):
                 app = self.server.manager
                 try:
                     with app.lock:

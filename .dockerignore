@@ -4,6 +4,14 @@
 !.dockerignore
 !LICENSE
 !NOTICE.md
+!RECORDINGS.md
+!ANALYTICS.md
+!UI28.md
+!MONITOR.md
+!TRUST.md
+!TRUST_UI.md
+!squachwatch/trust.py
+!squachwatch/live_hour.py
 !DISTRIBUTION.md
 !README.md
 !packaging/build.py
@@ -12,6 +20,8 @@
 !squachwatch/app.py
 !squachwatch/classifier_info.py
 !squachwatch/collection.py
+!squachwatch/analytics.py
+!squachwatch/recordings.py
 !squachwatch/parser.py
 !squachwatch/serial_worker.py
 !squachwatch/sqm.py

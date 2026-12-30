@@ -1,20 +1,38 @@
 # SquachTape
 
-A local flight recorder for SquachWatch. Browse the observation log, pin rows, annotate familiar signals, and review changes over time. SquachTape counts observations, not people or physical devices.
+A local flight recorder for SquachWatch. View live USB reads, review saved sessions and annotate familiar signals without a cloud account or custom firmware. This unofficial companion counts observations, not people or physical devices.
 
-This unofficial companion reads the board over USB. Its dashboard, SQLite history and watchlists run on your computer. No cloud account or custom firmware is required for stock WHO/LOG reads.
+![SquachTape log and observation inspector](docs/command-center.png)
 
-![SquachTape Command Center showing six sample observations, signal meters and the inspector for a pinned beacon](docs/command-center.png)
+<details><summary>Preview the Trust Center</summary>
 
-*Offline preview with synthetic observations and addresses.*
+![Trust Center with a demo beacon and local decisions](docs/trust.png)
+
+</details>
+
+*Both previews use offline synthetic observations and addresses.*
 
 ### Docker quick start
 
-```sh
-docker compose up -d --build
-```
+Run `docker compose up -d --build` from the source root. Open [the offline demo](http://127.0.0.1:8797/) at that exact address. It has no USB access. For a Linux device and volume setup see [the deployment guide](DISTRIBUTION.md).
 
-Open [the local demo](http://127.0.0.1:8797/) using that exact address. It uses synthetic data and has no USB access. For Linux serial setup and volume handling, see [the deployment guide](DISTRIBUTION.md).
+**Upgrading to 2.9?** Stop recording, shut down the companion, then back up and verify the entire private state directory or volume before replacing the application. The first history write can upgrade SQLite. Older versions cannot open an upgraded database. To roll back, stop the new version, preserve its state separately, then restore the complete matching pre-upgrade backup and previous application together. Do not point two instances at one volume or USB port.
+
+Named recordings store the latest 256 reports in `recordings.json` independently of database expiry. Keep this file private alongside SQLite and workspace files. A restart interrupts a recording; it never starts a new one. New detail charts do not reconstruct earlier observations. See [Scanner and groups](UI28.md), [Analytics](ANALYTICS.md) and [Recording reports](RECORDINGS.md).
+
+## Trust Center
+
+Trust is a local decision about a reported type and exact address, not proof of the physical device or who owns it. A different address does not inherit trust. Review the observation and link it manually to equipment you recognize. An alias alone is not a trust decision. See [Trust Center](TRUST_UI.md) and [storage and API](TRUST.md).
+
+The dashboard cannot change the board's Ignore or Watch lists. Local labels do not silence the board. Keep the entire state directory private and back it up together. Anyone with access to this unauthenticated interface can view and change local decisions. Keep it on loopback or a restricted network; do not use these labels to grant access.
+
+## Viewing versus saving
+
+- **Live monitoring** refreshes the current snapshot while the dashboard is visible and already connected in stock mode. Tabs share a single reader, targeting a 30-second cadence. Pause in each tab to stop requesting refreshes. A read already underway may finish. Monitoring does not save readings, connect USB, or start a recording.
+- **Background collection** saves history on the host even when the browser is closed. Start or stop it explicitly. Pausing live viewing does not stop collection.
+- **Named recordings** use that same collector for a manual or timed session with a report. Stop background collection before starting a recording. The live viewer follows the collector's chosen interval instead of inserting extra reads. A connected board may still have an old snapshot, particularly with a long interval or a failed read.
+
+See [Monitoring](MONITOR.md) for the refresh rules.
 
 ## Try the offline demo first
 
@@ -27,6 +45,8 @@ python3 -B -m squachwatch --snapshot packaging/demo.txt --state-dir .demo-state 
 Open the exact `http://127.0.0.1:…` printed in the terminal. Stop with Ctrl-C. The **OFFLINE SNAPSHOT** contains two invented observations. This command has no SSH or USB transport. Snapshots never feed collection; an empty history is expected. Try saving an equipment name and restarting with the same demo directory. Never reuse that directory for hardware.
 
 ## What persists
+
+`trust.json` holds up to 4,096 local decisions and the latest 1,024 edits, including evidence and inventory references. Expiration or revocation does not erase evidence or audit history. Trust applies to one state directory; use a separate directory per scanner.
 
 One server per private `--state-dir` (default `~/.local/share/squachwatch-usb-manager`). Storage belongs to the dashboard computer, not your browser or board.
 

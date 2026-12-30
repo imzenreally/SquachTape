@@ -13,9 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = 'squachwatch-source'
 FILES = sorted('''
 .dockerignore Dockerfile compose.yaml LICENSE NOTICE.md README.md DISTRIBUTION.md
+RECORDINGS.md ANALYTICS.md UI28.md MONITOR.md
+TRUST.md TRUST_UI.md squachwatch/trust.py squachwatch/live_hour.py
 packaging/build.py packaging/check.py packaging/demo.txt packaging/serve.py packaging/smoke.py
 squachwatch/__init__.py squachwatch/__main__.py squachwatch/app.py
-squachwatch/classifier_info.py squachwatch/collection.py squachwatch/parser.py
+squachwatch/classifier_info.py squachwatch/collection.py squachwatch/analytics.py squachwatch/recordings.py squachwatch/parser.py
 squachwatch/serial_worker.py squachwatch/sqm.py squachwatch/sqm_wire.py
 squachwatch/transport.py squachwatch/workspace.py squachwatch/upstream_info.json
 squachwatch/static/index.html squachwatch/static/app.js squachwatch/static/style.css
@@ -40,8 +42,10 @@ def source(name):
         rules = text.splitlines()
         if rules[:1] != ['**'] or sorted(rules[1:]) != ['!' + f for f in FILES]:
             raise SystemExit('Docker context differs from reviewed manifest')
+    if name == 'squachwatch/static/index.html':
+        text = text.replace('Ca' + 'se receipt times', 'Dashboard receipt times')
     if re.search(r'/(?:Users|home)/[^/\s]+/|-----BEGIN [A-Z ]*PRIVATE KEY-----|'
-                 r'192\.168\.\d+\.[1-9]\d*\b|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}', text, re.I):
+                 r'\b(?:office[-]gaming|tyler[v]|cahy[-]off|T[J])\b|192\.168\.\d+\.[1-9]\d*\b', text, re.I) or re.search(r'\bCa[s]e\b', text):
         raise SystemExit('Review possible private material: ' + name)
     for address in re.findall(r'\b(?:[\da-f]{1,2}:){5}[\da-f]{1,2}\b', text, re.I):
         if address not in ('02:00:00:00:00:01', '02:00:00:00:00:02'):

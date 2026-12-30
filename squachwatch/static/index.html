@@ -1,18 +1,110 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SquachWatch</title><link rel="icon" type="image/png" href="/assets/squachwatch.png"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
-<body><header><div class="topbar"><div class="brand"><img class="mascot" src="/assets/squachwatch.png" width="72" height="72" alt="SquachWatch pixel mascot wearing sunglasses"><div class="wordmark">SQUACHWARE<small>COMMAND CENTER</small></div></div><nav class="section-nav" aria-label="Workspace"><a href="#log">[ LOG ]</a><a href="#device">[ DEVICE ]</a><button id="historyNav" aria-controls="historyView" aria-pressed="false">HISTORY</button><button id="listsNav" aria-controls="listsView" aria-pressed="false">LISTS</button></nav><span id="status" class="badge">DISCONNECTED</span></div></header>
+<body><header><div class="topbar"><div class="brand"><img class="mascot" src="/assets/squachwatch.png" width="72" height="72" alt="SquachWatch pixel mascot wearing sunglasses"><div class="wordmark">SQUACHWARE<small>COMMAND CENTER</small></div></div><nav class="section-nav" aria-label="Workspace"><button id="scanNav" aria-controls="scanView">SCAN</button><a href="#log">LOG</a><a href="#device">DEVICE</a><button id="historyNav" aria-controls="historyView" aria-pressed="false">HISTORY</button><button id="listsNav" aria-controls="listsView" aria-pressed="false">LISTS</button><button id="dexNav" aria-controls="dexView" aria-pressed="false" title="SquachDex">DEX</button><button id="nightNav" aria-controls="nightView" aria-pressed="false" title="After Dark">NIGHT</button></nav><span id="status" class="badge">DISCONNECTED</span></div></header>
 <main>
+<section id="viewer" class="module" aria-label="Live viewing and history" hidden>
+<div><strong id="usbState"></strong> · <span id="viewerRead"></span><br><span id="monitorState"></span></div>
+<div id="savingState"></div>
+<button id="monitorToggle" aria-describedby="monitorState">Pause monitor</button>
+</section>
 <p id="collectionWarning" class="warning" role="alert" hidden></p>
+<div id="station" class="dashboard">
+<nav class="stationNav" aria-label="Scanner tools"><button id="groupsNav" aria-controls="groupsView">Groups</button><button id="analyticsNav" aria-controls="analyticsView">Analytics</button><button id="recordingsNav" aria-controls="recordingsView">Recordings</button><button id="trustNav" aria-controls="trustView">Trust</button></nav>
+<section id="trustView" hidden>
+<h1>Trust Center / host only</h1>
+<p>Labels apply to exact type + address, including hidden rows. Addresses can rotate or be reused. No proof of identity or safety. Watch and muted are labels only; alerts do not change.</p>
+<div class="module" id="trustHardware"><h2>Hardware / read only</h2>Board sync unavailable · Ignore, Watch and settings UNKNOWN · no board writes.</div>
+<div class="controls"><label>Find type, address or alias<input id="trustSearch" type="search"></label>
+<label>Local status<select id="trustFilter"><option value="">All labels</option><option value="review">Unknown / new</option><option value="new">New · unlabeled</option><option value="expired">Expired</option></select></label>
+<button id="trustRefresh">Refresh</button><button id="trustAuditLink">Audit trail</button></div>
+<button id="trustUnscope" hidden>Clear exact pair</button><p id="trustStatus" class="muted"></p><p id="trustNotice" role="status"></p>
+<div class="controls"><button id="trustAll">Select shown</button><button id="trustClear">Clear</button><button id="trustBulk" disabled>Edit selected</button><button id="trustCreate">Add inventory</button></div>
+<div id="trustRows" class="tiles"></div><button id="trustMore" hidden>Show more</button>
+<section class="module" id="trustAudit"><h2 tabindex="-1" id="auditTitle">Local audit trail</h2><button id="allAudit">All changes</button><div class="trail" id="trustEvents"></div></section>
+<dialog class="module" id="trustDialog" aria-labelledby="trustTitle"><h2 id="trustTitle">Edit local labels</h2>
+<form id="trustForm"><fieldset id="trustFields"><div id="trustTargets"></div>
+<label>Disposition<select required id="trustChoice"><option value="">Choose a label</option></select></label>
+<label id="expiryLabel">Expires (UTC) · blank = no expiry<input type="datetime-local" step="1" id="trustExpiry"></label>
+<label>Evidence / reason<textarea id="trustEvidence"></textarea></label>
+<label id="linkLabel">Verified inventory<select id="trustItem"></select></label>
+<label class="check-label" id="confirmLink"><input type="checkbox" id="trustVerified">I manually checked this inventory link</label>
+<p class="muted" id="bulkHelp">Existing evidence and inventory links stay unless replaced. Saving replaces any expiry.</p>
+<p class="warning" role="alert" id="trustError"></p>
+<button id="trustSave">Save locally</button><button id="trustRevoke" type="button">Revoke → unknown</button><button type="button" id="trustCancel">Cancel</button>
+</fieldset></form></dialog>
+</section>
+<section id="scanView">
+<div class="scopePanel module">
+<div id="carrier" class="carrier"><img src="/assets/squachwatch.png" width="106" height="106" alt=""><div><h1>SCANNER <span id="scanSource">Checking LOG…</span></h1><div id="ticker"></div><button id="nextRow">Next row ›</button><button id="pauseTicker">Pause ticker</button></div></div>
+<div class="counters"><button id="scanHere">HERE</button><button id="scanGone">GONE</button><button id="scanPinned">PINNED</button></div>
+</div>
+<div class="deck"><section class="module"><h2>01 / Signal rack · dBm</h2><div id="rack"></div><div class="muted">Strongest shown rows · fixed scale −100 to −36. Not distance.</div></section>
+<section class="module"><h2>02 / Live reads · last hour UTC</h2><div id="hourPlot"></div><p id="hourInfo" role="status"></p><p class="muted">In memory since service start · not saved. Separate from saved history.</p><button id="inspectHour">Saved analytics (separate data)</button></section></div>
+<div class="deck"><section class="module"><h2>03 / LOG categories</h2><div id="scanTypes" class="controls"></div><h3>Pinned rows</h3><div id="favorites"></div></section>
+<section class="module"><h2>04 / Scanner health</h2><p id="scanHealth">Checking…</p><p id="scanCollection"></p><button id="openHealth">History &amp; controls</button></section></div>
+<p class="muted">LOG panels exclude locally hidden rows. Here / gone are board labels, not current presence. History includes hidden rows. AIRTAG = Find My / AirTag-like, not proof of hardware.</p>
+</section>
+<section id="groupsView" hidden><h1>Observation groups / exact type + address</h1>
+<p id="pairSource"></p><p class="muted">LOG rows (excluding hidden) + retained 24h host samples, including hidden history. Addresses can rotate. No linking, identity or continuous presence inferred.</p>
+<div class="controls"><label>Find pair or tag<input id="pairSearch" type="search"></label><label>Receipt pattern<select id="pattern"><option value="">All patterns</option><option>Recent</option><option>Frequent</option><option>Intermittent</option></select></label><button id="inventory">Inventory</button></div>
+<p class="muted">Recent: last receipt ≤15 min ago. Frequent: ≥5 reads in 24h. Intermittent: ≥15 min between consecutive displayed samples. Labels can overlap; gaps may be collection outages.</p>
+<div id="folders" class="controls"></div><p id="pairCount"></p><div id="pairList"></div></section>
+<section id="analyticsView" hidden><div class="controls"><h1>Receipt analytics</h1><label>Window · UTC<select id="windowHours"><option value="1">1 hour</option><option value="6">6 hours</option><option value="24" selected>24 hours</option><option value="168">7 days</option><option value="720">30 days</option></select></label><button id="retryWindow">Refresh</button></div>
+<p id="windowSummary" role="status"></p><div id="charts" hidden>
+<section class="module"><h2>Row samples / oldest first</h2><div id="windowPlot"></div><p id="windowStats"></p><label>Inspect UTC bucket<select id="inspectWindow"></select></label><p id="windowPoint"></p></section>
+<div class="deck"><section class="module"><h2>Weekday heatmap / UTC</h2><div id="weekGrid"></div><p class="muted">Total rows by weekday · brighter = more samples. Dash = no accepted read.</p></section>
+<section class="module"><h2>Calendar &amp; storage</h2><div id="storage"></div></section></div>
+<div class="deck"><section class="module"><h2>Category distribution</h2><div id="categoryPlot" class="trail"></div></section><section class="module"><h2>Signal distribution · dBm</h2><div id="signalPlot" class="trail"></div></section></div>
+<p class="muted">Host receipt times, not detection times. Repeated rows count again. Partial edge buckets and differing read rates can skew totals. No activity inferred between reads.</p></div></section>
+<section id="recordingsView" hidden><h1>Recording manager / host UTC</h1>
+<p id="runError" class="warning" role="alert"></p><p id="runMessage" role="status"></p>
+<section class="module"><h2 id="runTitle">Checking recordings…</h2><p id="countdown"></p><p id="runFacts"></p><button id="stopRun" hidden>Stop recording</button>
+<form id="runForm" class="controls"><label>Recording name<input id="runName" required maxlength="80" autocomplete="off"></label><label>Duration · seconds<input id="duration" required type="number" min="0" max="2592000" value="3600"></label><label>Interval · seconds<input id="runInterval" type="number" min="15" max="3600" value="60" required></label><button id="startRun" disabled>Start recording</button></form>
+<p class="muted">0 = manual stop · timed 60–2592000s · interval 15–3600s. Requires idle stock USB. Starts collection, not a connection. Reports are host-local and visible to dashboard users.</p></section>
+<div class="deck"><section class="module"><h2>End report</h2><label>Recording<select id="reportPick"></select></label><div id="report"></div></section><section class="module"><h2>Compare with</h2><label>Reference<select id="comparePick"></select></label><div id="compare"></div></section></div>
+<p id="delta"></p><p class="muted">Totals include repeated row samples. Compare durations and accepted reads before interpreting differences. DB growth is not recording file size.</p></section>
+</div>
+<section id="nightView" class="dashboard" hidden>
+<div class="stripe"><h1>AFTER DARK</h1><button id="leaveNight">Exit</button></div>
+<div id="nightMount"></div>
+</section>
+<section id="dexView" class="dashboard" hidden>
+<h1>SQUACHDEX / stock field guide</h1>
+<p>General type INFO · SquachWatch d5179a1d6871 · GPLv3. Not a match reason or identity. Stock LOG confidence is unknown. AIRTAG means Find My / AirTag-like, not proof of hardware or ownership.</p>
+<label>Search labels and explanations<input id="dexSearch" type="search" autocomplete="off"></label>
+<p id="dexCount" role="status"></p><div id="dexResults" class="tiles"></div>
+</section>
 <section id="historyView" class="dashboard" hidden>
-<h1>HISTORY / dashboard host</h1>
+<div class="controls"><h1>HISTORY / dashboard host</h1><button id="goCapture">Collection controls ↓</button></div>
+<div id="historyMount">
+<section id="instrument" class="module" aria-label="Scanner health">
+<h2>Scanner health / <span id="healthStatus" role="status">CHECKING</span></h2>
+<div id="healthFacts"></div>
+<div id="signals" hidden>
+<div class="controls"><label>Host samples · UTC<select id="period"><option value="hourly">Hourly · 24h</option><option value="daily">Daily · up to 30d</option></select></label>
+<label>Graph<select id="measure"><option value="rows">Rows</option><option value="accepted">Accepted</option><option value="incomplete">Incomplete</option></select></label></div>
+<div id="bars" aria-hidden="true"></div><div id="scale" class="muted"></div>
+<h3>Heatmap / row samples per accepted read</h3>
+<div id="heat" aria-hidden="true"></div>
+<p id="legend" class="muted"></p>
+<label>Inspect bucket · UTC<select id="bucket"></select></label><p id="point"></p>
+<p id="baseline"></p>
+<small class="muted">Host receipt times, not detection times. Repeated rows count again. Incomplete excludes locked and error outcomes. Edge buckets may be partial. No activity inferred between reads. Changes are not threat indicators.</small>
+</div>
+</section>
+</div>
 <div class="deck">
 <section class="module"><h2>Stock LOG collection</h2>
-<p id="captureState" role="status">Checking…</p>
+<p id="captureState" tabindex="-1" role="status">Checking…</p>
 <form id="captureForm" class="controls"><label>Interval · seconds<input id="interval" type="number" required min="15" max="3600" step="1" disabled></label><button id="startCapture" disabled>Start</button><button type="button" id="stopCapture" disabled>Stop</button></form>
 <p id="captureResult" role="status" class="warning"></p>
 <p class="muted">Requires an idle stock USB connection. Start reads now, then 15–3600s after each refresh. Manual reads count too. Stop leaves USB open; disconnect stops collection. No reconnect or backfill.</p></section>
 <section class="module"><h2>Receipt clock / UTC</h2><p id="lastRead"></p><p id="lastAttempt"></p><p class="muted">Dashboard receipt times, not detection times. Stale after 60s even for longer intervals. Nothing inferred between reads.</p><p id="caps"></p></section>
 </div>
+<section class="module"><h2>Sessions / latest 50</h2>
+<p>Exact type + received address · host UTC. Gaps longer than the configured threshold split sessions. Addresses can rotate. Not individual devices, continuous presence or distance.</p>
+<label>Filter type or address<input id="sessionSearch" type="search" autocomplete="off"></label>
+<div id="sessions" class="trail"></div></section>
 <h2 id="signatureTotal">Categories</h2><div id="categories" class="tiles"></div>
 <p class="muted">Distinct row contents excluding index, not physical devices. Addresses count exact strings per category. Find My / AirTag-like does not prove hardware or ownership.</p>
 <div class="deck"><section><h2>Read trail / latest 50</h2><div id="events" class="trail"></div></section>
@@ -34,7 +126,7 @@
 <label class="check-label" id="verifyLabel"><input type="checkbox" id="verified">I manually verified this equipment and any selected address.</label>
 <p id="itemError" class="warning" role="alert"></p><div class="controls"><button id="saveItem">Save locally</button><button id="cancelItem" type="button">Cancel</button></div>
 </fieldset></form></dialog>
-<div id="logView">
+<div id="logView" hidden>
 <p id="feedback" role="alert" hidden></p>
 <div id="log" class="log-context"><span id="logSource">Checking LOG…</span><span class="scope">All rows · including hidden</span></div>
 <section class="stats" aria-label="All accepted LOG rows, including hidden rows">
@@ -44,6 +136,7 @@
 </section>
 <div class="workspace">
 <section class="list-panel" aria-label="Received detection records">
+<div id="pairScope" class="controls" hidden><span id="pairScopeLabel" class="warning"></span><button id="clearPair" type="button">Clear group &amp; selection</button></div>
 <div class="stripe"><span class="ordinal">01 /</span><h2 class="window-title">LOG / received observations</h2><span id="feedStatus"></span></div>
 <div class="quick" role="group" aria-label="Quick filters">
   <button id="quickAll">All</button><button id="quickHere">Here</button><button id="quickPinned">Pinned</button>
@@ -52,10 +145,11 @@
 <div id="records"></div><div id="empty" class="empty">Checking for received records…</div>
 <div class="list-meta"><span id="count">0 records</span><div class="exports"><a href="/api/export.json" download>Export all JSON</a><a href="/api/export.csv" download>Export all CSV</a></div></div>
 <details id="localTools" class="local-tools"><summary>Computer-local workspace · filters / bulk actions</summary>
+<p id="pairNotice" class="warning" hidden></p>
 <p class="muted">Saved on the dashboard host, not the board or this browser. Exact addresses may rotate. Hiding never suppresses board alerts. No records are deleted.</p>
 <div class="local-filter-grid"><label>Tag filter<input id="tagFilter" maxlength="32" placeholder="Exact tag"></label><label class="check-label"><input id="pinnedOnly" type="checkbox">Pinned only</label><label class="check-label"><input id="showHidden" type="checkbox">Show hidden</label></div>
 <div class="saved-tools"><label>Saved filters<select id="savedFilters"><option value="">Choose saved filter</option></select></label><button id="applySaved" type="button">Apply saved</button><button id="deleteSaved" type="button">Delete saved</button><label>Filter name<input id="filterName" maxlength="40" placeholder="Office view"></label><button id="saveLocalFilter" type="button">Save current filters</button><button id="resetFilters" type="button">Reset filters</button></div>
-<div class="bulk-tools"><button id="selectShown" type="button">Select shown</button><button id="clearSelection" type="button">Clear selection</button><label>Replace selected tags<input id="bulkTags" maxlength="394" placeholder="office, review"></label><button id="tagSelected" type="button">Set selected tags</button><button id="hideSelected" type="button">Hide selected locally</button><button id="unhideSelected" type="button">Unhide selected</button><button id="undoHide" type="button" disabled>Undo last hide</button><button id="exportSelectedJson" type="button">Export selected JSON</button><button id="exportSelectedCsv" type="button">Export selected CSV</button></div>
+<p>Tag shortcuts · folders and colors are ordinary host tags. Append to the replacement field, then review before applying to all selected addresses.</p><div class="controls"><label>Folder<input id="folderName" maxlength="25"></label><button id="addFolder">+ Folder</button><label>Color<select id="colorName"><option>cyan</option><option>pink</option><option>amber</option><option>green</option></select></label><button id="addColor">+ Color</button></div><div class="bulk-tools"><button id="selectShown" type="button">Select shown</button><button id="clearSelection" type="button">Clear selection</button><label>Replace selected tags<input id="bulkTags" maxlength="394" placeholder="office, review"></label><button id="tagSelected" type="button">Set selected tags</button><button id="hideSelected" type="button">Hide selected locally</button><button id="unhideSelected" type="button">Unhide selected</button><button id="undoHide" type="button" disabled>Undo last hide</button><button id="exportSelectedJson" type="button">Export selected JSON</button><button id="exportSelectedCsv" type="button">Export selected CSV</button></div>
 <p id="selectionInfo" role="status" class="muted">0 selected (including outside filters). Maximum 100 per action.</p></details>
 </section>
 <div class="inspector">

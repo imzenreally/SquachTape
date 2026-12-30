@@ -4,9 +4,11 @@ This is an **unofficial** computer-side SquachWatch USB management application. 
 
 ## Source and license
 
+**2026-12-30 UTC · SquachTape 2.9 modifications.** The SquachTape project added host-side history, monitoring, recording reports, analytics, an in-memory live read chart, equipment links and local trust annotations, and adapted the dashboard, packaging and documentation. Public source: https://github.com/imzenreally/SquachTape . This kit does not distribute firmware or a container image. Original artwork, license notices and upstream inputs remain attributed below.
+
 Upstream: **SquachWatch-CYD**, by skizzophrenic and its contributors, https://github.com/skizzophrenic/SquachWatch-CYD .
 
-Pinned tag **v1.56.0**, commit **d5179a1d687151c5efeec63547b54021617c265d**. The local upstream checkout HEAD was read back before import. Reused source/art is under the upstream **GNU General Public License version 3**; the complete upstream `LICENSE` is copied verbatim as this staging app's `LICENSE`. This staged derivative, including generated adaptations and new app source, is supplied under GPLv3 with corresponding source here. No upstream copyright or source headers were removed. Preserve this notice/license/source when redistributing and meet GPL obligations; a network test is not an upstream endorsement.
+Pinned tag **v1.56.0**, commit **d5179a1d687151c5efeec63547b54021617c265d**. Reused source/art is under the upstream **GNU General Public License version 3**; the complete upstream `LICENSE` is copied verbatim as this app's `LICENSE`. This derivative, including generated adaptations and new app source, is supplied under GPLv3 with corresponding source here. No upstream copyright or source headers were removed. Preserve this notice/license/source when redistributing and meet GPL obligations.
 
 ## Exact imported files
 

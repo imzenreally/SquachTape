@@ -1,6 +1,6 @@
-# Unofficial SquachWatch companion — private container kit
+# SquachTape · source distribution and Docker setup
 
-Local evaluation only. No release, sharing, deployment, device access or upstream changes are authorized by this kit. The default is a **synthetic OFFLINE SNAPSHOT**. Its two invented observations are not hardware evidence. No SSH client configuration, credentials, device grants, firmware, write profile or auto-connect are needed.
+This unofficial companion ships as source, not a prebuilt image or firmware. The default is a **synthetic OFFLINE SNAPSHOT** with two invented observations. No SSH client configuration, credentials, device grants or auto-connect are needed. Keep your state volume separate from the source. Back up the stopped service before upgrading; see README for rollback.
 
 ## Assemble and check offline
 
@@ -49,7 +49,7 @@ services:
 
 This launcher option takes the device directly, replacing the snapshot. Stock WHO/LOG requests need both read and write permission; kernel access itself does not filter commands. Do not pass all of /dev, mount writable sysfs, grant privileged mode, forward agents or bypass identity checks. Revalidate after unplug/replug. If namespaces, permissions or sysfs prevent verification, stop. Opening can reboot hardware; no management profile is exposed. Docker Desktop on macOS runs a Linux VM, not a native Linux ttyUSB host. No supported Mac USB passthrough or SSH mode in this kit. Separately authorized native CLI SSH use needs an independently configured trusted host key and noninteractive credentials outside this image. Never bake or mount personal SSH material here.
 
-## Source and license gate before any future conveyance
+## Checklist for redistribution and derivative images
 
 - [ ] Obtain separate authorization and review all source, image layers, metadata and build provenance for personal identifiers, examples, secrets and private addresses. Exclude local overrides, environment files, captures, state, exports, caches, diffs, reports, screenshots, historical trees and repository metadata. `.dockerignore` is not an archive filter.
 - [ ] Preserve GPLv3 LICENSE, NOTICE.md, upstream copyright and modification notices, exact pinned source paths/commit, original mascot and vendored classifier sources. Record dated changes, including this unofficial container adaptation (2026-12-28). Keep the three unmodified fonts with their individual SIL OFL 1.1 notices and reserved names. No endorsement implied.
